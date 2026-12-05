@@ -1,7 +1,7 @@
 ; Imports that define the process control block layout.
 ;
           extrn PROC
-          extrn PAGE_MP
+          extrn PAGE_MP,PG_MP
           extrn P_FLAGS
 
           ; Register stored

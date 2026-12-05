@@ -99,6 +99,8 @@ zmac $INCLUDE $AFLAGS ./cmdhelp.asm
 zmac $INCLUDE $AFLAGS ./cmdcons.asm
 zmac $INCLUDE $AFLAGS ./more.asm
 
+# NOTE: In the following pcb.rel must ALWAYS be the first file in the 0xC000 page. Don't
+# change this. Ever. Code in mempage assumes this mapping to optimise page mapping logic.
 ld80 -o ./loader.tmp -P 0068 -D 3400 -O ihex -s - -m -S 2048 \
         ./zout/loader.rel \
         ./zout/disassembler.rel \
@@ -164,6 +166,10 @@ rm ./loader.tmp
 if [ -n "$RELEASE" ]; then
   echo "Building Emulator ROM"
 
+  node ../tools/hextform --fix ../images/$TARGET.hex ../images/charset.hex > ../images/$TARGET.tmp
+  # rm ../images/$TARGET.hex
+  mv -f ../images/$TARGET.tmp ../images/$TARGET.hex
+
   # Create a ROM binary image file for the emulator.
   hex2bin -l 524288 ../images/$TARGET.hex
 
@@ -172,4 +178,7 @@ if [ -n "$RELEASE" ]; then
 
   # Tidyup
   rm ../images/$TARGET.bin
+
+	# Symlink the latest release ROM image to make using the emulator easier
+	ln -sf ../images/$TARGET.rom ../images/zloader.rom
 fi

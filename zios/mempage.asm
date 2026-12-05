@@ -166,27 +166,21 @@ _shft:    RLCA
 ; HL - The adjusted offset into that page, mapped as though in block 1.
 ; DE - WORKING SPACE, NOT SAVED!!
 _PGCALC:  LD    A,H
-          RLCA
+					AND   3Fh        ; Mask off the upper 2 bits to get offset into block in A
+					OR    A,40h      ; Force into block 1 (0x4000..0x7FFF). Want this into H and previous H into A
+
+					LD    D,A        ; Swap H and A using D as a temporary store
+					LD    A,H        ; Get the original upper bits back
+					LD    H,D        ; And restore the mapped version
+          RLCA             ; The upper 2 bits are the block number.
           RLCA
           AND   03h        ; A now contains the block number.
-          LD    D,A        ; Save to return
-
-          ; And map the address in HL so it's in BLOCK 1.
-          LD    A,3Fh
-          AND   H
-
-          ; Set bit 6 so it's in block 1
-          OR    A,40h
-
-          ; And move back to the address
-          LD    H,A
-          LD    A,D        ; Return the page we selected in A and D
           RET
 
-; ------------ PGADJ
+; ------------ P_ADJ
 ; Take a 16 bit address in application space and translate that into a page number and an offset.
-; HL - load address. Translate in a page and offset then load that page into board page 1 and
-;      return the offset in HL
+; HL - load address. The upper 2 bits will be the Z80 16K block number (0-3) and the lower
+;      bits the offset into that block return the offset in HL.
 ; Return:
 ; A  - The actual physical page number to be mapped
 ; HL - The adjusted offset into that page
@@ -195,12 +189,43 @@ P_ADJ::   CALL  _PGCALC
 
           ; A is the logical block number in application space. Translate that in a RAM
           ; page number.
-          LD    DE,PAGE_MP
-          ADD   E
+          LD    D,high(PG_MP)
           LD    E,A      ; Monitor memory is linked from 2000h so won't cross a 256 byte boundary.
-          LD    A,(DE)   ; DE is now the address of the PAGE_MP for the addressed page in application space
+          LD    A,(DE)   ; A now contains the physical memory page number containing the input address (HL)
           RET
 
+; ------------ P_ADJX
+; Take a 16 bit address in application space and translate that into a pair of
+; page numbers and an offset. The two page numbers are:
+;    D: The page number in which the mapped address resides
+;    E: The next page number after the value in D
+; Note that if the address mapped is in application block 3 then D will contain the last page
+; in the application space and E will be page 0 so that standard 16t bit wrapping is correctly
+; handled.
+; HL - load address. The upper 2 bits will be the Z80 16K block number (0-3) and the lower
+;      bits the offset into that block return the offset in HL.
+; Return:
+; E  - The physical page number that contains the input (HL) address
+; D  - The page that maps to the _next_ block
+; HL - The adjusted offset into that page
+P_ADJX::  CALL  _PGCALC
+
+					; HL is the offset address and needs to be preserved and returned.
+					EX    DE,HL    ; HL is now free
+
+	        ; A is the logical block number. Use as index into PG_MP which is
+					; linked to address 0xC000 (which must not be changed!). See warning in
+					; pcb.asm
+					LD    H,high(PG_MP)
+          LD    L,A      ; HL is now the correct index into PG_MP
+          LD    A,(HL)   ; A now contains the physical memory page number containing the input address (HL)
+					INC   L
+					RES		2,L      ; Wrap if we were in block 3
+					LD    H,(HL)   ; The page number of the next block.
+					LD    L,A      ; The page number of the target block.
+
+					EX    DE,HL    ; Get the registers back where we want them
+          RET
 
 ; ------------- PGRESTX
 ; Restore page 1 and 2 to the application space. Used after extended instructions that have to map

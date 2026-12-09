@@ -33,7 +33,7 @@ CURCHR      EQU   CHRSET+255*16
 PGCHRS      EQU   LNCHRS * NUMLNS
 
 ; Address of last byte of video memory
-LASTBYTE    EQU   VIDEOM + PGCHRS
+LASTBYTE    EQU   VIDEOM + PGCHRS - 1
 
 ; Address of start of last line in video memory.
 LASTLN      EQU   VIDEOM + PGCHRS - LNCHRS
@@ -54,7 +54,7 @@ CLRMEM   MACRO
 ; ------ V_PRT
 ; This is the only application entry point to the display driver (the others are
 ; for initialisation and cursor blinking). Process the character in the accumulator.
-; How the character is processed is dependent on the current state of the parsing
+; How the character processed is dependent on the current state of the parsing
 ; engine, which in turn depends on previous characters.
 ; INPUT:  A  - Character to process
 ;
@@ -62,39 +62,40 @@ CLRMEM   MACRO
 V_PRT:      PUSH    HL
             PUSH    DE
             PUSH    BC
+
+						; Save state
+            LD      HL,VPTR
+            LD      DE,VOLD
+            CALL    CP4
+
             LD      C,A
             XOR     A
             LD      (VMASK),A
             MAPMEM
             LD      A,C
-            CALL    V_PRT2
+
+						; Process the character in A in the context of the current
+						; VSTATEV state machine value.
+            LD      HL,(VSTATEV)
+            CALL    CALLHL
+
             CLRMEM
-            LD      A,1
             LD      (VMASK),A
             POP     BC
             POP     DE
             POP     HL
             RET
 
-; ------ V_PRT
-; Process the character in A to the current cursor position and move
-; forward one character, scrolling if necessary.
-V_PRT2:     LD      HL,(VPTR)
-            LD      (VOLD),HL
-            LD      HL,(VPTR+2)
-            LD      (VOLD+2),HL
-            LD      HL,(VSTATEV)
-            JP      (HL)
 
 ; ------ NORMAL
 ; Default state handler for the NORMAL case. Check whether the character to be
 ; processed is the start of a known sequence and if not write it to the VDU.
 ; If it's the start of a sequence then change the state machine appropriately.
 NORMAL:     CALL    CURS_OFF
+						CP      CR
+						JR      Z,V_CR
             CP      LF
             JR      Z,V_DOWN
-            CP      CR
-            JR      Z,V_CR
             CP      TAB
             JR      Z,V_TAB
             CP      FF
@@ -112,8 +113,7 @@ NORMAL:     CALL    CURS_OFF
             OR      (HL)
             LD      HL,(VPTR)    ; Normal character
             LD      (HL),A
-            CALL    V_RIGHT      ; Move on
-            RET
+            JR      V_RIGHT      ; Move on
 
 ; ------ V_INIT
 ; Initialise the VDU:
@@ -129,23 +129,23 @@ NORMAL:     CALL    CURS_OFF
 ;              1: Create inverse video of characters for upper 128 byte range
 ;
 V_INIT:   LD     (APPPAGE),A
+          XOR    A
+					LD     (VCURS),A
+					LD     (VMASK),A
           MAPMEM
-          LD       A,B
-          OR       A          ; Zero?
+
+					LD       A,B        ; Save mode flag
+					LD       DE,CHRSET
+					LD       BC,0800h   ; Always copy the first 2K (128 characters)
+					LDIR
+          OR       A          ; Test mode flag (originally from B)
           JR       NZ,.invert ; No, so go create an inverse video set
-          LD       BC,$1000   ; The character set is 4K
-          LD       DE,CHRSET  ; Desitnation address
+					LD       B,08h      ; Copy the rest of the character set
           LDIR
           JR       .end
 
-.invert:  LD       BC,$800    ; The first 128 characters are 2K
-          LD       DE,CHRSET  ; Desitnation address
-          LDIR
-
-          ; Manually create the upper 128 characters
-          LD       HL,CHRSET
-          LD       DE,CHRSET+$800
-          LD       BC,$800
+.invert:  LD       B,08h      ; 2K
+          LD       HL,CHRSET  ; Source address
 .next:    LD       A,(HL)
           CPL
           LD       (DE),A
@@ -157,432 +157,294 @@ V_INIT:   LD     (APPPAGE),A
           JR       NZ,.next
 
 .end:     CALL     V_CLS
-
+					CALL     CURS_ON
           CLRMEM
+					LD       A,1
+					LD       (VMASK),A   ; Re-enable cursor ISR
           RET
 
-
-; ---- V_CLS
-; Fill the entire 80x25 line display with spaces
-V_CLS:    LD      HL,VIDEOM
-          LD      DE,VIDEOM+1
-          LD      BC,PGCHRS
-          LD      (HL),' '
-          LDIR
-          LD      HL,0
-          LD      (VLINE),HL
-          LD      HL,VIDEOM
-          LD      (VPTR),HL
-          CALL    CURS_MK
-          RET
 
 ; ------ V_SCRUP
 ; Scroll up - will scroll the current scroll region and clear the bottom line.
 V_SCRUP:    LD      DE,(SCR_MTOP)
             LD      HL,LNCHRS
-            ADD     HL,DE                ; HL: Start of second line, DE top region line
-            LD      BC,(SCR_MSZ)         ; Number of characters to LDIR (Should be 80 less than region size)
-            LDIR
-
-            ; Clear bottom line to spaces
-            LD      HL,(SCR_LASTL)
-            LD      D,H
-            LD      E,L
-            INC     DE
-            LD      (HL),' '
-            LD      BC,LNCHRS-1
-            LDIR
-            RET
+            ADD     HL,DE          ; HL: Start of second line, DE top region line
+            LD      BC,(SCR_MSZ)   ; Number of characters to LDIR (Should be 80 less than region size)
+            LDIR                   ; Leaves DE pointing directly at the bottom line
+            JR      CLRLN          ; Clear bottom line and return
 
 ; ------ V_SCRDN
 ; Scroll down - will scroll characters down one line and clear the top line.
 V_SCRDN:    LD      HL,(SCR_MBOT)
-            PUSH    HL
-            LD      DE,LNCHRS
-            OR      A
-            SBC     HL,DE                 ; HL = one line up
-            POP     DE                    ; DE = Memory bottom
-            LD      BC,(SCR_MSZ)
-            LDDR
-            ; Clear top line
-            LD      HL,(SCR_MTOP)
+						LD      D,H
+						LD      E,L
+						LD      BC,-LNCHRS
+						ADD     HL,BC             ; HL is the start of the last line in the croll region
+						LD      BC,(SCR_MSZ)
+						LDDR
+            LD DE,  (SCR_MTOP)
+
+						; Fall through directly into CLRLN
+						; JR      CLRLN          ; Clear top line (DE is already SCR_MTOP after LDDR)
+
+; Clear a single 80-character line to spaces.
+; Input:  DE = start of line
+; Destroys: BC, DE, HL
+CLRLN:      EX      DE,HL
+            LD      BC,LNCHRS
+            ; Drop through to FILLSP
+
+; ------ FILLSP
+; Fill BC characters starting at HL with spaces (' '). Safely
+; handles BC = 0 or 1.
+; Input:  HL = start address, BC = count
+; Destroys: A, BC, DE, HL
+FILLSP:     LD      A,B
+            OR      C
+            RET     Z              ; Nothing to fill (BC == 0)
+            LD      (HL),' '
+            DEC     BC
+            LD      A,B
+            OR      C
+            RET     Z              ; Only 1 character needed filling
             LD      D,H
             LD      E,L
             INC     DE
-            LD      (HL),' '
-            LD      BC,LNCHRS-1
             LDIR
-            ; If cursor in region then adjust, if outside region then do not adjust.
-            CALL    isInReg
-            RET     C
-            LD      A,L
-            INC     A
-            LD      (VLINE),A
-            LD      HL,(VPTR)
-            LD      DE,LNCHRS
-            ADD     HL,DE
-            LD      (VPTR),HL
             RET
 
+
+; ------ CHINSDEL
+; Shared setup for V_CHINS and V_CHDEL.
+; Out: Carry SET if VARG1 >= remaining chars on line (caller should erase to EOL).
+;      Carry CLEAR if shift needed:
+;        A = count of chars to shift (1..79), B = 0, C = VARG1 (1..79)
+CHINSDEL:   LD      A,(VARG1)       ; How many characters to insert
+            OR      A
+            JR      NZ,.vok         ; If it's zero then make it 1. Answer must be at least 1!
+            INC     A               ; 0 defaults to 1
+            LD      (VARG1),A
+.vok:       LD      C,A             ; C = VARG1 (1..255)
+            LD      A,LNCHRS        ; 80
+            LD      HL,VCOL         ; Points to current position, eg 12
+            SUB     (HL)            ; A = remaining chars from VCOL to end of line (1..80). eg 80-12 = 68
+            SUB     C               ; A = chars to shift = (80 - VCOL) - VARG1. eg 80-12-1 = 67
+            RET     C               ; Carry set -> VARG1 > remaining chars -> erase to EOL!
+						LD      B,0
+            RET     NZ              ; Carry clear, A > 0 -> need to shift A chars!
+            SCF                     ; A == 0 (VARG1 == remaining chars) -> treat as erase to EOL!
+            RET
+
+; ------ V_CHINS (ESC [ Pn @ - Insert Character)
 ; ------ Insert `n` blank characters at the current cursor position. Cursor doesn't move.
-V_CHINS:    LD      A,(VCOL)
-            CP      LNCHRS            ; End of line?
-            JR      Z,_eol
+V_CHINS:    CALL    CHINSDEL
+            JR      C,_ertoend      ; VARG1 >= remaining chars -> clear to EOL
 
-            ; Work out how many characters to insert.
-            PUSH    HL
-            LD      L,A               ; Save  VCOL
-            LD      A,(VARG1)
-            OR      A                 ; Zero means 1.
-            JR      NZ,.ok
-            INC     A
-            LD      (VARG1),A
-.ok:        ADD     L                 ; Position of last space to insert. If past end then just clear the line.
-            CP      LNCHRS
-            JR      NC,_ertoend        ; Inserting more than there's room for
+            PUSH    BC              ; Save BC = VARG1 (B=0, C=VARG1)
+            PUSH    AF              ; Save A = chars to shift
 
-            PUSH    DE
-            PUSH    BC
-            LD      HL,(VPTR)           ; Current position, need end of line
-            LD      DE,80
-            ADD     HL,DE
-            LD      A,(VCOL)
+            ; Compute end of line - 1: VPTR + (79 - VCOL)
+            LD      A,LNCHRS-1      ; Eg 79
+            LD      HL,VCOL         ; Current cursor position, eg 12
+            SUB     (HL)            ; 79-12 = 67
             LD      E,A
             LD      D,0
+            LD      HL,(VPTR)       ; Current position plus number of characters to insert
+            ADD     HL,DE           ; HL = last char of current line
+            LD      D,H
+            LD      E,L             ; DE = dest (end of line - 1)
             OR      A
-            SBC     HL,DE             ; HL is end of line
-            PUSH    HL
-            LD      A,(VARG1)
-            LD      E,A
-            SBC     HL,DE             ; Move back number of chars to insert
-            POP     DE                ; DE end of line, HL (VARG1) characters back from the end
-            LD      BC,(VPTR)
-.mv:        DEC     HL
-            DEC     DE
-            LD      A,(HL)
-            LD      (DE),A
-            LD      A,L
-            CP      C
-            JR      NZ,.mv
-            LD      A,H
-            CP      B
-            JR      NZ,.mv
-            ; Space move, now clear the new characters
-.clr:       LD      (HL),' '
-            INC     HL
-            LD      A,L
-            CP      E
-            JR      NZ,.clr
-            LD      A,H
-            CP      D
-            JR      NZ,.clr
-            POP     BC
-            POP     DE
-            POP     HL
-            CALL    CURS_MK
-            JR      CURS_ON
+            SBC     HL,BC           ; HL = src (dest - VARG1)
 
+            POP     AF              ; A = chars to shift
+            LD      C,A             ; BC = chars to shift (B is still 0!)
+            LDDR                    ; Shift right! (Leaves DE = VPTR + VARG1 - 1)
+
+            LD      HL,(VPTR)
+            POP     BC              ; BC = VARG1 spaces to fill
+            JR      _ch_fill
+
+
+; ------ V_CHDEL (ESC [ Pn P - Delete Character)
 ; ------ Delete `n` blank characters at the current cursor position. Cursor doesn't move.
-V_CHDEL:    LD      A,(VCOL)
-            CP      LNCHRS-1          ; End of line?
-            JR      Z,_eol
+V_CHDEL:    CALL    CHINSDEL
+            JR      C,_ertoend      ; VARG1 >= remaining chars -> clear to EOL
 
-            ; Work out how many characters to insert.
-            PUSH    HL
-            LD      L,A               ; Save  VCOL
-            LD      A,(VARG1)
-            OR      A                 ; Zero means 1.
-            JR      NZ,.ok
-            INC     A
-            LD      (VARG1),A
-.ok:        ADD     L                 ; Position of last space to insert. If past end then just clear the line.
-            CP      LNCHRS
-            JR      NC,_ertoend       ; Deleting more than chars on the line so just delete line
-
-            PUSH    DE
-            PUSH    BC
-            LD      HL,(VPTR)         ; Current position, need end of line
-            PUSH    HL
-            LD      DE,80
-            ADD     HL,DE
-            LD      A,(VCOL)
-            LD      E,A
-            LD      D,0
-            OR      A
-            SBC     HL,DE             ; HL is end of line
-            LD      B,H
-            LD      C,L               ; This is where to copy to
-            POP     DE                ; Get VPTR back
+            LD      C,A             ; BC = chars to shift (B is already 0!)
+            LD      DE,(VPTR)       ; DE = dest (VPTR)
             LD      A,(VARG1)
             LD      L,A
             LD      H,0
-            ADD     HL,DE             ; Second pointer
-.mv:        LD      A,(HL)
-            LD      (DE),A
-            INC     HL
-            INC     DE
-            LD      A,L
-            CP      C
-            JR      NZ,.mv
-            LD      A,H
-            CP      B
-            JR      NZ,.mv
-            ; Space move, now clear the new characters
-.clr:       DEC     HL
-            LD      (HL),' '
-            LD      A,L
-            CP      E
-            JR      NZ,.clr
-            LD      A,H
-            CP      D
-            JR      NZ,.clr
-            POP     BC
-            POP     DE
-            POP     HL
-            CALL    CURS_MK
-            JR      CURS_ON
+            PUSH    HL              ; Save VARG1 spaces to fill at end of line
+            ADD     HL,DE           ; HL = src (VPTR + VARG1)
+            LDIR                    ; Shift left! (Leaves DE = start of trailing space area!)
 
-            ; Number of characters to insert is more than room on the line so just clear the line.
+            EX      DE,HL           ; HL = start of trailing spaces
+            POP     BC              ; BC = VARG1 spaces to fill
+
+_ch_fill:   CALL    FILLSP
+_ch_done:   CALL    V_NORM          ; Reset VSTATEV=NORMAL, VARG1=0, VARG2=0, and run CURS_MK
+            JR      CURS_ON         ; Restore cursor and return
+
+
+
+; ------ _ertoend
+; Erase from cursor to end of line and restore state + cursor.
 _ertoend:   XOR     A
             LD      (VARG1),A
-            POP     HL
-            JR      L_LNERASE
-
-_eol:       PUSH    HL
-            LD      HL,(VPTR)
-            LD      (HL),' '
-            POP     HL
-            JP      CURS_MK
-
-
-
+            CALL    L_LNERASE       ; Erases to EOL and calls V_NORM
+            JR      CURS_ON         ; Restore cursor (fixes invisible cursor bug!)
 
 
 
 ; ------ V_LNINS - Insert a line at the current cursor position but ONLY if
 ; the cursor is within the scroll region. If this is the bottom line of the
 ; scroll region then the line is cleared.
-V_LNINS:    CALL    LNINSDEL    ; Check parameters and llok for shortcuts
-            RET     Z           ; Didn't need to scroll
+V_LNINS:    CALL    LNINSDEL        ; Sets up VPTR=start of line, clamps VARG1, handles full clear
+            JR      Z,_insdel_e     ; Nothing left to scroll -> reset state & cursor
 
             ; Going to have to scroll the number of lines we're inserting.
             ; Work out/ do the block copy. A and VARG1 contain number of rows that need to
             ; be scrolled.
+						; Compute source end = SCR_MBOT - (VARG1 * 80)
+						LD      DE,0
+						LD      A,(VARG1)
+            CALL    Aby80           ; HL = VARG1 * 80
+						EX      DE,HL           ; DE = VARG1 * 80
+						LD      HL,(SCR_MBOT)
+						OR      A               ; Clear carry
+            SBC     HL,DE           ; HL = source end (1 past last byte to move)
+
+						; Byte count to move = HL - VPTR
             PUSH    HL
-            PUSH    DE
-            PUSH    BC
-            LD      HL,(SCR_MBOT)
-
-            CALL    NEG            ; Negate value
-
-            EX      DE,HL
-            LD      A,(VARG1)      ; Number of lines
-            LD      L,A
-            LD      H,0
-
-            ; Calculate: (HL * 80) + (-SCR_MBOT)
-            CALL    HLby80
-
-            ; Negate again to get the actual address: - ((HL * 80) + (- SCR_MBOT))
-            CALL    NEG
-
-            ; HL now points to the end of the last line to move
-            LD      DE,(SCR_MBOT)
-
-            ; Copy until HL = VPTR
-            LD      BC,(VPTR)
-
-.copynext:  DEC     HL
-            DEC     DE
-            LD      A,(HL)
-            LD      (DE),A
-            LD      A,L
-            CP      C
-            JR      NZ,.copynext
-            LD      A,B
-            CP      H
-            JR      NZ,.copynext
-
-            ; HL now contains VPTR and DE is the start of the line to which we need to clear.
-.clrnx2:    LD      (HL),' '
-            INC     HL
-            LD      A,E
-            CP      L
-            JR      NZ,.clrnx2
-            LD      A,D
-            CP      H
-            JR      NZ,.clrnx2
-
-            ; Finished!
-            POP     BC
-            POP     DE
+            LD      DE,(VPTR)
+            OR      A
+            SBC     HL,DE
+            LD      B,H
+            LD      C,L             ; BC = byte count to copy
             POP     HL
-            CALL    CURS_MK
-            CALL    CURS_ON
-            RET
+            DEC     HL              ; HL = last source byte
+            LD      DE,(SCR_MBOT)
+            DEC     DE              ; DE = last destination byte
+            LDDR                    ; Shift lines down!
+
+            ; Clear VARG1 lines starting at VPTR (DE+1 is exact end of cleared area!)
+            LD      HL,(VPTR)
+            EX      DE,HL           ; DE = VPTR, HL = last cleared byte
+            INC     HL              ; HL = 1 past last cleared byte
+            OR      A
+            SBC     HL,DE           ; HL = VARG1 * 80 bytes to clear
+            LD      B,H
+            LD      C,L
+            EX      DE,HL           ; HL = VPTR, BC = count
+            CALL    FILLSP
+            JR      _insdel_e
+
 
 
 ; ------ V_LNDEL - Delete VARG1 lines at the current cursor position but ONLY if
 ; the cursor is within the scroll region. If this is the bottom line of the
 ; scroll region then the line is cleared.
-V_LNDEL:    CALL    LNINSDEL    ; Check parameters and llok for shortcuts
-            RET     Z           ; Didn't need to scroll
+V_LNDEL:    CALL    LNINSDEL        ; Check parameters and llok for shortcuts
+            JR      Z,_insdel_e     ; Nothing left to scroll -> reset state & cursor
 
-            ; Need to scroll/clear region.
-            ; Work out/ do the block copy. A and VARG1 contain number of rows that need to
-            ; be scrolled.
-.doscroll:  PUSH    HL
-            PUSH    DE
-            PUSH    BC
+            ; Source start = VPTR + (VARG1 * 80)
             LD      DE,(VPTR)
-            LD      A,(VARG1)      ; Number of lines
-            LD      L,A
-            LD      H,0
-
-            ; Calculate: (HL * 80) + (-SCR_MBOT)
-            CALL    HLby80
-
-            ; HL now points to the start first line after the area to delete.
-            LD      DE,(VPTR)
-
-            ; Copy until HL = SCR_MBOT
-            LD      BC,(SCR_MBOT)
-
-.copynext:  LD      A,(HL)
-            LD      (DE),A
-            INC     HL
-            INC     DE
-            LD      A,L
-            CP      C
-            JR      NZ,.copynext
-            LD      A,B
-            CP      H
-            JR      NZ,.copynext
-
-            EX      DE,HL
-            ; HL now contains VPTR and DE is the start of the line to which we need to clear.
-
-.clrnx2:    LD      (HL),' '
-            INC     HL
-            LD      A,E
-            CP      L
-            JR      NZ,.clrnx2
-            LD      A,D
-            CP      H
-            JR      NZ,.clrnx2
-
-            ; Finished!
-            POP     BC
-            POP     DE
-            POP     HL
-            CALL    CURS_MK
-            CALL    CURS_ON
-            RET
-
-; Do all the setup for line inset/delete. Return A=0 (Z set) to indicate nothing else needs to be done
-; Return A!=0 to indicate that the region needs to be moved (scrolled).
-LNINSDEL:   PUSH    HL
-            CALL    isInReg          ; This leaves L=VLINE as a shortcut
-            JR      C,.noop          ; This does nothing outside of a scroll region. Nothing to do.
-
-            ; Make sure VARG1 is *AT LEAST* 1 and not >127
             LD      A,(VARG1)
+            CALL    Aby80           ; HL = VPTR + (VARG1 * 80)
+
+            ; Byte count to move = SCR_MBOT - HL
+            PUSH    HL
+						EX      DE,HL
+            LD      HL,(SCR_MBOT)    ; HL = SCR_MBOT, DE = source start
             OR      A
+            SBC     HL,DE
+            LD      B,H
+            LD      C,L             ; BC = byte count to copy
+            POP     HL              ; HL = source start
+            LD      DE,(VPTR)       ; DE = destination start
+            LDIR                    ; Shift lines up! (Leaves DE = start of bottom area to clear!)
+
+            ; Clear from DE to SCR_MBOT
+            LD      HL,(SCR_MBOT)
+            OR      A
+            SBC     HL,DE           ; HL = bytes to clear
+            LD      B,H
+            LD      C,L
+            EX      DE,HL           ; HL = start of area to clear, BC = count
+            CALL    FILLSP
+
+_insdel_e:  CALL    V_NORM          ; Reset VSTATEV=NORMAL, VARG1=0, VARG2=0, and run CURS_MK
+            JP      CURS_ON         ; Restore cursor and return
+
+; Shared setup for V_LNINS and V_LNDEL.
+; Out: Z set if operation complete (nothing to scroll), Z clear if caller must scroll.
+LNINSDEL:   CALL    isCInReg        ; C clear if inside region, L = VLINE
+            JR      C,.noop         ; Outside scroll region -> do nothing (VT100 spec)
+
+            ; Clamp VARG1 to 1..127
+            LD      A,(VARG1)
+            AND     $7F
             JR      NZ,.vok
             INC     A
-.vok:       AND     7fh
-            LD      (VARG1),A
+.vok:       LD      (VARG1),A
 
-            ; In region so all operations from here move to the start of the current line
+            ; Move cursor to column 0 of current line (VT100 IL/DL homes column)
             CALL    V_CR
 
-            ; Consider different cases:
-            ; 1. on the list line: clear the line
-            ; 2. number of lines >= available lines: clear to end of region
-            ; 3. Anything else, work out the block to delete.
-
-            ; L still contains VLINE from isInReg.
+            ; Total lines remaining in scroll region from VLINE to SCR_BOT inclusive
+            LD      HL,VLINE
             LD      A,(SCR_BOT)
-            CP      L
-            JR      NZ,.notlast
-
-            ; Cursor is on the last line of the current scroll region so just clear the line.
-            XOR     A
-            LD      (VARG1),A      ; Clear line
-            CALL    L_LNERASE
-            XOR     A              ; Nothing for the caller to do.
-            POP     HL
-            RET
-
-            ; Not on the last line. Work out MIN(VARG1, lines below curs in region)
-            ; L contains VLINE, A contains SCR_BOT
-.notlast:   SUB     L              ; Number of lines below cursor in region.
-            LD      L,A            ; Save
+            SUB     (HL)
+            INC     A               ; Remaining lines = (SCR_BOT - VLINE) + 1 (fixes off-by-one!)
+            LD      L,A             ; L = remaining lines
             LD      A,(VARG1)
-            CP      L              ; If +ve then asked for more lines than there are
-            JR      C,.doscroll
+            CP      L               ; Is VARG1 < remaining lines?
+            JR      C,.doscroll     ; Yes -> caller must scroll (returns with Z clear!)
 
-            ; Number of lines to scroll is greater than the number of lines
-            ; availabe so just clear to end of region.
-            LD      HL,(VPTR)
-            LD      A,' '
-            PUSH    DE
-            LD      DE,(SCR_MBOT)
-.clrnext:   LD      (HL),' '
-            INC     HL
-            LD      A,L
-            CP      E
-            JR      NZ,.clrnext
-            LD      A,H
-            CP      D
-            JR      NZ,.clrnext
-            POP     DE
-            POP     HL
-            XOR     A
-            CALL    CURS_MK
-            JR      CURS_ON
+            ; VARG1 >= remaining lines -> just clear from VPTR to SCR_MBOT!
+            ; (Also automatically handles cursor on SCR_BOT, saving the separate .notlast check!)
+            LD      HL,(SCR_MBOT)
+            LD      DE,(VPTR)
+            OR      A
+            SBC     HL,DE
+            LD      B,H
+            LD      C,L             ; BC = bytes from VPTR to SCR_MBOT
+            EX      DE,HL           ; HL = VPTR
+            CALL    FILLSP
 
-            ; None of the shortcuts worked so get the caller to scroll for us.
-.doscroll:  XOR     A        ; Return...
-            INC     A        ; '1' to indicate scroll required.
-            POP     HL
+.noop:      XOR     A               ; Return Z set (nothing left for caller to do)
             RET
 
-; There was nothing to do and no changes have been made (generally out of region)
-.noop:      XOR     A
-            POP     HL
+.doscroll:  OR      A               ; A >= 1, so OR A guarantees Z clear!
             RET
-
-
-
-
-
-
 
 ; Return carry CLEAR if the current (VLINE) is within the scroll region.
 ; C:     Set if inside scroll region
 ; L:     Contains VLINE
-isInReg:    LD      A,(VLINE)
+isCInReg:   LD      A,(VLINE)
+isInReg:  	LD      HL,SCR_TOP
+						CP      (HL)
             LD      L,A
-            LD      A,(SCR_TOP)
+						RET     C
+						INC     HL             ; HL -> SCR_BOT
+            LD      A,(HL)
             CP      L
-            RET     Z              ; If matches top line then definitely in window, no more checks and carry is clear
-            JR      NC,.outside    ; Definitely out of window. VLINE < SCR_TOP
-            LD      A,(SCR_BOT)
-            CP      L
-            RET                    ; C clear if inside window
-.outside:   SCF
-            RET
+            RET                    ; Is SCR_BOT < VLINE? (Sets C if outside, clears C if inside)
 
 
 ; ------ V_NORM
 ; Clear state machine back to 'NORMAL' - generally the end of an escape sequence.
-V_NORM:    LD      HL,NORMAL
-           LD      (VSTATEV),HL
-           XOR     A
-           LD      (VARG1),A
-           LD      (VARG2),A
-           JR      CURS_MK
+V_NORM:    LD      HL,0
+					 LD      (VARG1),HL      ; Clears both VARG1 and VARG2 to zero
+					 ; Fall through into V_RSTST!
+
+; ------ V_RSTST
+; Reset state vector to NORMAL and update cursor hardware/bitmap.
+V_RSTST:    LD      HL,NORMAL
+            LD      (VSTATEV),HL
+            JR      CURS_MK
+
 
 ; ------ V_ESC
 ; Start of an escape sequence. Change state.
@@ -594,15 +456,6 @@ V_ESC:     LD       HL,P_ESC
 ; sequences.
 P_ESC:     CP      '['
            JR      Z,V_CSI
-
-           ; Any sequence below WILL clear the state machine
-           PUSH    AF
-           LD      HL,NORMAL
-           LD      (VSTATEV),HL
-           XOR     A
-           LD      (VARG1),A
-           POP     AF
-
            CP      ESC
            JR      Z,V_NORM
            CP      '7'
@@ -610,10 +463,8 @@ P_ESC:     CP      '['
 
            ; The following change cursor position so switch off.
            CALL    CURS_OFF
-
            CP      '8'
            JR      Z,L_RESTC
-
            CP      'M'
            JR      Z,L_SUP         ; Similar to L_UP but will scroll if at top of scroll region.
            CP      'D'
@@ -624,13 +475,12 @@ P_ESC:     CP      '['
 
 ; ------ V_CSI
 ; 0x9B pressed or '[' after ESC
-V_CSI:     LD      HL,P_CSI
-           LD      (VSTATEV),HL
-           XOR     A
-           LD      (VARG1),A
-           LD      (VARG2),A
-           LD      HL,VARG1
+V_CSI:     LD      HL,0
+           LD      (VARG1),HL      ; Clear VARG1 an VARG2
+					 LD      HL,VARG1
            LD      (ARGPTR),HL
+					 LD      HL,P_CSI
+           LD      (VSTATEV),HL
            RET
 
 
@@ -639,46 +489,44 @@ V_CSI:     LD      HL,P_CSI
 ; the current input argument. If it's a ';' then move to the second argument.
 ; Return Z:  Processed, no further action
 ;       !Z:  Unprocessed character (A unchanged)
-_DIGIT:    CP      '9'+1
+_DIGIT:    CP      ';'
+           JR      Z,.semi      ; Check ';' first so A stays completely untouched!
+           CP      '0'
+					 RET     C            ; < '0' -> unprocessed (A unchanged, NZ guaranteed)
+					 CP      '9'+1
            JR      NC,.notdec
-           SUB     '0'
-           JR      C,.notdec
 
-           ; Decimal digit. Add into argument
+					 ; Decimal digit. Add into argument
+					 SUB     '0'
+					 LD      D,A
            LD      HL,(ARGPTR)
-           LD      D,A
            LD      A,(HL)       ; Current value
-           ADD     A
-           LD      E,A
-           ADD     A
-           ADD     A
-           ADD     E            ; A multiplied by 10
-           ADD     D            ; Add in new units
+           ADD     A            ; x2
+           LD      E,A          ; Store x2
+           ADD     A            ; x4
+           ADD     A            ; x8
+           ADD     E            ; x8+x2 = x10
+           ADD     D            ; Add in new digit
            LD      (HL),A
            XOR     A            ; Processed so return zero (with Z set)
            RET
 
-.notdec:   CP      ';'
-           RET     NZ           ; Only other option supported
-
-           PUSH    HL
-           LD      HL,VARG2
-           LD      (ARGPTR),HL
-           POP     HL
+.semi:     LD      HL,VARG2
+					 LD      (ARGPTR),HL
            XOR     A            ; processed.
            RET
-
+.notdec:   OR      A            ; Clear Z flag (A >= '9'+1 so A != 0 -> NZ guaranteed!)
+					 RET
 
 
 ; ESC [ seen.
 P_CSI:     CALL    _DIGIT
            RET     Z           ; Nothing more to do.
 
-           CALL    CURS_OFF
+					 CP      '?'
+           JR      Z,.csiq     ; Unknown - reset state.
 
-           ; All other options reset the state
-           LD      HL,NORMAL
-           LD      (VSTATEV),HL
+           CALL    CURS_OFF
 
            CP      'r'
            JR      Z,L_REGION
@@ -714,14 +562,10 @@ P_CSI:     CALL    _DIGIT
            JR      Z,L_OVER     ; Overwrite mode
            CP      'm'
            JR      Z,L_ATTR     ; Overwrite mode
-           CP      '?'
-           JR      NZ,V_NORM    ; Unknown - reset state.
 
            ; Enter CSIQ state
-           LD      HL,P_CSIQ
+.csiq:     LD      HL,P_CSIQ
            LD      (VSTATEV),HL
-
-
            RET
 
 
@@ -730,15 +574,16 @@ P_CSIQ:    CALL    _DIGIT
            RET     Z           ; Nothing more to do.
 
            CALL    CURS_OFF
+           CP      'h'
+           JR      Z,L_EN
+           CP      'l'
+           JR      Z,L_DIS
+					 JR      _csiq_end
 
            ; All other options reset the state
            LD      HL,NORMAL
            LD      (VSTATEV),HL
 
-           CP      'h'
-           JR      Z,L_EN
-           CP      'l'
-           JR      Z,L_DIS
            JR      V_NORM
 
 
@@ -746,18 +591,21 @@ P_CSIQ:    CALL    _DIGIT
 ; Move cursor forward until the next 8th char. Inefficient at
 ; the moment!
 V_TAB:      LD      A,(VCOL)
+            LD      C,A         ; Save original VCOL
+						ADD     A,8         ; Move forward 8 characters
+						AND     $F8         ; And prevernt moving beyond the next tab
+						CP      LNCHRS      ; If one beyond the end of the line then VT100 should clamp at last char
+						JR      C,.tabok
+						LD      A,LNCHRS-1  ; Lock at last position on line to conform with VT100 spec
+
+.tabok:     LD      (VCOL),A
+            SUB     C           ; Subtract the original number
+						LD      E,A
+						LD      D,0
             LD      HL,(VPTR)
-            ; Calculate target
-            LD      E,A
-            ADD     8           ; Simple 8 character tabs
-            AND     $F8         ; To get to the tab position. A is the target.
-            LD      (VCOL),A    ; Save position
-            SUB     E           ; Number of characters to move forward in A
-            LD      E,A
-            LD      D,0
-            ADD     HL,DE       ; New VPTR position
+						ADD     HL,DE       ; New VPTR position
             LD      (VPTR),HL
-            JR      V_ADJ
+            JR      V_ADJ       ; Adjust the position
 
 
 ; ------ V_BS
@@ -783,28 +631,25 @@ V_DEL:      LD      A,(VCOL)
 
 ; ------ V_CR
 ; Move to the start of the current line.
-V_CR:       LD      A,(VCOL)
-            LD      E,A
+V_CR:       LD      HL,VCOL
+            LD      E,(HL)
             XOR     A
+						LD      (HL),A
             LD      D,A
             LD      HL,(VPTR)
             SBC     HL,DE
             LD      (VPTR),HL
-            LD      (VCOL),A
-            CALL    CURS_MK
-            RET                 ; No need to adjust here
+            JR      CURS_MK
 
-; ------ V_DOWN
-; Move down one line
-V_DOWN:     LD      A,(VLINE)
-            INC     A
-            LD      (VLINE),A
-            LD      HL,(VPTR)
-            LD      DE,LNCHRS
-            ADD     HL,DE
-            LD      (VPTR),HL
-            JR      V_ADJ
-
+; ---- V_CLS
+; Fill the entire 80x30 line display with spaces
+V_CLS:    LD      HL,VIDEOM
+          LD      (VPTR),HL
+					LD      BC,PGCHRS
+					CALL    FILLSP         ; Clear the entire screen
+          LD      HL,0
+          LD      (VLINE),HL
+          JR      CURS_MK
 
 ; ------ LOOP
 ; Call the routine in HL the number of times specified
@@ -815,15 +660,18 @@ LOOP:       LD      A,(VCEN)
             CALL    V_CENABLE      ; Disable the cursor
             LD      A,(VARG1)
             OR      A
-            JR      NZ,.next
-            INC     A
-.next:      LD      (VARG1),A
-            PUSH    HL
-            CALL    CALLHL
+            JR      NZ,.cntok
+            INC     A              ; 0 defaults to 1 iteration
+.cntok:     LD      B,A            ; Loop counter
+
+.next:      PUSH    BC             ; Preserve loop counter B
+            PUSH    HL             ; Preserve target routine address HL
+            CALL    CALLHL         ; Execute one step
             POP     HL
-            LD      A,(VARG1)
-            DEC     A
-            JR      NZ,.next
+						POP     BC
+						DJNZ    .next
+
+						CALL    V_NORM
             POP     AF
             JR      V_CENABLE       ; Restore cursor state
 
@@ -831,78 +679,77 @@ CALLHL:     JP      (HL)
 
 ; ------ Define the scroll region (top,bottom]
 ; First parameter is the top, second in the bottom.
-L_REGION:   CALL    ARGNORM         ; L:VARG1, H:VARG2
-            LD      A,L             ; Is the top line in range?
-            CP      NUMLNS
-            JR      C,.cap1         ; Bad value
-            LD      L,NUMLNS
-.cap1:      LD      A,H
-            CP      NUMLNS
-            JR      C,.cap2         ; Bad value
-            LD      H,NUMLNS
-            DEC     H
-            DEC     L
-            LD      (VARG1),HL
-            ; Bottom must be at least one more than top
-.cap2:      PUSH    BC
-            LD      B,H             ; Save VARG2 - bottom
-            LD      C,L             ; Save top line
+L_REGION:   LD      A,(VARG2)
+            OR      A
+						JR      .hasbot
+						LD      A,NUMLNS
+						LD      (VARG2),A
+.hasbot:    CALL    ARGNORM         ; L:VARG1, H:VARG2
+            DEC     L               ; Convert top to 0-based
             LD      A,L
-            SUB     H               ; Number of lines in the region. Must be greater than 1
-            JR      NC,.badReg      ; Invalid - region must be at least 2 lines.
+            CP      NUMLNS          ; Out of range (>= NUMLNS)?
+            JR      C,.topok
+            LD      L,NUMLNS-1
+.topok:     DEC     H               ; Convert bottom to 0-based
+            LD      A,H
+            CP      NUMLNS          ; Out of range (>= NUMLNS)?
+            JR      C,.botok
+            LD      H,NUMLNS-1
+.botok:     LD      A,L
+            CP      H               ; Require top < bottom (at least 2 lines in region)
+            JR      NC,V_NORM       ; Invalid region -> ignore and reset state
 
-            ; Calculate parameters for this region
-            ; C: VARG1 - top
-            ; B: VARG2 - bottom
-            PUSH    DE
-            PUSH    HL
+            LD      (SCR_TOP),HL    ; Store SCR_TOP (L) and SCR_BOT (H) in one 16-bit write!
+            PUSH    HL              ; Save L=top, H=bottom
 
-            ; Multiply top line by 80 to get to start of regions.
-            LD      L,C
-            LD      H,0
-
-            ; Work out memory address for start of first line in scroll region.
+            ; SCR_MTOP = VIDEOM + (top * 80)
+            LD      A,L
             LD      DE,VIDEOM
-            CALL    HLby80                     ; HL points to start of first line in scroll region
-            LD      (SCR_MTOP),HL              ; And save for future use
-            PUSH    HL                         ; and locally to calculate the number of characters
+            CALL    Aby80
+            LD      (SCR_MTOP),HL
+            EX      DE,HL           ; DE = SCR_MTOP (saved for SCR_MSZ!)
 
-            ; Do the same for the bottom line address
-            LD      L,B
-            LD      H,0
+            ; SCR_MSZ = (bottom * 80) - (top * 80) = (VIDEOM + bottom*80) - SCR_MTOP
+            POP     AF              ; A = H (bottom line)
+            PUSH    DE              ; Save SCR_MTOP
             LD      DE,VIDEOM
-            CALL    HLby80                     ; HL points to start of last line in scroll region
-            LD      DE,79
-            ADD     HL,DE                      ; Last character at end of scroll region.
+            CALL    Aby80           ; HL = start of bottom line (VIDEOM + bottom*80)
+            LD      (SCR_LASTL),HL  ; (Optional: omit if you removed SCR_LASTL earlier!)
+            POP     DE              ; DE = SCR_MTOP
+            PUSH    HL              ; Save start of bottom line
+            OR      A
+            SBC     HL,DE           ; HL = (bottom - top) * 80 = SCR_MSZ!
+            LD      (SCR_MSZ),HL
+
+            ; SCR_MBOT = start of bottom line + 80 (1 past last byte of region, matching your V_SCRDN!)
+            POP     HL              ; HL = start of bottom line
+            LD      DE,LNCHRS       ; Note: see check below on +79 vs +80!
+            ADD     HL,DE
             LD      (SCR_MBOT),HL
-            LD      DE,79
-            OR      A
-            SBC     HL,DE                      ; Start of last line
-            LD      (SCR_LASTL),HL             ; Stored
-            POP     DE
-            OR      A
-            SBC     HL,DE                      ; Number of bytes in scroll region
-            LD      (SCR_MSZ),HL               ; And save
-
-            ; And store the region in memory (use for optimsation?)
-            LD      (SCR_TOP),BC
-            POP     HL
-            POP     DE
-.badReg:    POP     BC
             JR      V_NORM
 
-; ------ Save the current cursor position
-L_SAVEC:    LD      HL,(VPTR)
-            LD      (VSAVED),HL
-            LD      HL,(VPTR+2)
-            LD      (VSAVED+2),HL
-            JR      V_NORM
 
-L_RESTC:    LD      HL,(VSAVED)
-            LD      (VPTR),HL
-            LD      HL,(VSAVED+2)
-            LD      (VPTR+2),HL
-            JR      V_NORM
+; ------ L_SAVEC (ESC 7) & L_RESTC (ESC 8)
+; Save / restore 4-byte cursor block (VPTR, VLINE, VCOL).
+L_RESTC:    LD      HL,VSAVED
+            LD      DE,VPTR
+            CALL    CP4
+            CALL    V_NORM          ; Reset state machine and run CURS_MK
+            JR      CURS_ON         ; Restore cursor on screen (fixes invisible cursor bug!)
+
+L_SAVEC:    LD      HL,VPTR
+            LD      DE,VSAVED
+						CALL    CP4
+            JR      V_NORM          ; Reset state machine and run CURS_MK
+
+; CP4 - Copy 4 bytes from HL to DE
+; HL, DE and BC are all changed.
+CP4:        LDI
+            LDI
+						LDI
+            LDI
+						RET
+
 
 
 ; ------ ARGNORM
@@ -950,48 +797,38 @@ L_NSCDN:    LD      HL,V_SCRDN
             JR      LOOP
 
 ; ------ Enable or disable the cursor. The arg MUST be 25.
-L_EN:      LD      A,(VARG1)
-           CP      25             ; Enable cursor
-           JR      Z,V_CENABLE
-           CP      5              ; Enable inverse video
-           RET     NZ
-           LD      A,80h
-           LD      (CATTR),A
-           RET
+L_EN:      LD      B,80h          ; Non-zero for V_CENABLE, $80 for CATTR
+           JR      _csiq_set
 
-L_DIS:     LD      A,(VARG1)
-           CP      5
-           JR      Z,L_INVOFF
-           CP      25
-           RET     NZ
-           XOR     A
-           JR      V_CENABLE
-
-L_INVOFF:  XOR     A
+L_DIS:     LD      B,$00           ; 0 for V_CENABLE, $00 for CATTR
+_csiq_set: LD      A,(VARG1)
+           CP      25              ; Mode 25: DECTCEM (Show/Hide Cursor)
+           JR      Z,.cursor
+           CP      5               ; Mode 5: DECSCNM (Inverse Video)
+           JR      NZ,_csiq_end    ; Unsupported private mode -> clean exit
+           LD      A,B
            LD      (CATTR),A
-           RET
+           JR      _csiq_end
+
+.cursor:    LD      A,B
+            LD      (VCEN),A        ; Store enable flag (V_NORM + CURS_ON will draw/hide it!)
+						JR      _csiq_end       ; Shows cursor if VCEN != 0, or leaves it off if VCEN == 0!
 
 ; ------ Switch between overwrite and insert mode.
-L_INS:     LD      A,(VARG1)
-           CP      4
-           RET     NZ
-           LD      A,1
-           LD      (VINS),A
-           DEC     A
-           LD      (VCURS),A
-           LD      A,0x03
-           LD      (VCMASK),A
-           JR      CURS_MK
+L_INS:     LD      BC,0x0103    ; B = 1 (VINS = insert), C = $03 (underline mask)
+           JR      _set_ins
 
-L_OVER:    LD      A,(VARG1)
-           CP      4
-           RET     NZ
-           XOR     A
+L_OVER:    LD      BC,0x00FF    ; B = 0 (VINS = overwrite), C = $FF (block mask)
+_set_ins:  LD      A,(VARG1)
+           CP      4            ; Mode 4 = Insert/Replace Mode (IRM)
+					 JR      NZ,_csiq_end
+					 LD      A,B
            LD      (VINS),A
-           LD      (VCURS),A
-           LD      A,0xFF
-           LD      (VCMASK),A
-           JR      CURS_MK
+					 LD      A,C
+					 LD      (VCMASK),A
+           LD      HL,VCURS
+           INC     (HL)
+           JR      _csiq_end
 
 ; ------ L_ATTR
 ; Set character attributes. Currently only support inverse video.
@@ -999,77 +836,59 @@ L_ATTR:   LD      A,(VARG1)
           OR      A
           JR      Z,.invoff
           CP      7
-          RET     NZ           ; Not recognised
+          JR      NZ,_csiq_end           ; Not recognised
           LD      A,80h
 .invoff:  LD      (CATTR),A
-          JR      CURS_MK
 
-
-
+_csiq_end:CALL    V_NORM
+          JR      CURS_ON
 
 ; ------ No loop count for this one. If at the top of the scroll area then
 ; scroll up. Otherwise move the cursor up one line.
-L_SUP:      LD      A,(VLINE)             ; Where we are now
-            LD      L,A
-            LD      A,(SCR_TOP)
-            CP      L                     ; If same then scroll down
-            CALL    Z,V_SCRDN
-            JR      V_UP
+L_SUP:      LD      HL,SCR_TOP
+            LD      A,(VLINE)             ; Where we are now
+						CP      (HL)                  ; Are we at SCR_TOP (top of region)?
+						JR      NZ,V_UP               ; No -> move cursor up one line
+						CALL    V_SCRDN               ; Yes -> scroll region down and stay on SCR_TOP
+						JR      V_NORM
 
 ; ------ L_LNERASE
 ; Parameter dictates what to erase:
 ; No value/0   - Erase from cursor to end of line
 ; 1            - Erase from current position to start of line
 ; 2            - Erase entire line
-L_LNERASE:  LD      A,(VARG1)
+L_LNERASE:  LD      HL,(VPTR)
+            LD      A,(VCOL)
+						LD      B,A                 ; B = VCOL
+            LD      A,(VARG1)
             OR      A
             JR      Z,.eraseEnd
             DEC     A
             JR      Z,.eraseStrt
             DEC     A
             JR      Z,.eraseLine
-            JR      V_NORM              ; Unknown
+            JR      NZ,V_NORM           ; Unknown so ignore
 
-.eraseEnd:  PUSH    HL
-            LD      A,(VCOL)
-            LD      HL,(VPTR)
-.next:      LD      (HL),' '
-            INC     HL
-            INC     A
-            CP      80
-            JR      NZ,.next
-.fin:       POP     HL
-            JR      V_NORM
-
-.eraseStrt: PUSH    HL
-            LD      A,(VCOL)
-            LD      HL,(VPTR)
-.next2:     LD      (HL),' '
-            DEC     HL
-            OR      A
-            JR      Z,.fin
-            DEC     A
-            JR      .next2
-            JR      .fin
-
-
-.eraseLine: PUSH    HL
-            PUSH    DE
-            LD      A,(VCOL)
-            LD      E,A
+						; 2: Erase entire line.
+.eraseLine: LD      E,B                 ; DE = VCOL (now 16 bits)
             LD      D,0
-            OR      A
-            LD      HL,(VPTR)
-            SBC     HL,DE           ; HL points to start of line
-            LD      A,80
-.next3:     LD      (HL),' '
-            INC     HL
-            DEC     A
-            JR      NZ,.next3
-            POP     DE
-            POP     HL
-            JR      V_NORM
+						OR      A                   ; Clear carry
+						SBC     HL,DE               ; HL = Start of current line
+						LD      B,0                 ; Pretend VCOL = 0 and fall into .eraseEnd
 
+.eraseEnd:  LD      A,LNCHRS            ;
+            SUB     B                   ; A = LNCHRS - VCOL giving number of characters to clear
+						LD      B,A                 ; B = number of chars to clear
+.loopEnd    LD      (HL),' '
+            INC     HL
+						DJNZ    .loopEnd
+						JR      V_NORM
+
+.eraseStrt: INC     B              ; Include character under cursor (VCOL + 1 chars)
+.loopStrt:  LD      (HL),' '
+            DEC     HL
+            DJNZ    .loopStrt
+            JR      V_NORM
 
 
 ; ------ L_ERASE
@@ -1079,145 +898,86 @@ L_LNERASE:  LD      A,(VARG1)
 ; 2            - Erase entire screen, cursor home
 L_ERASE:    LD      A,(VARG1)
             OR      A
-            JR      Z,.eraseDown
+            JR      Z,.eraseDown  ; 0: cursor to end of screen
             DEC     A
-            JR      Z,.eraseUp
+            JR      Z,.eraseUp    ; 1: start of screen to cursor (inclusive)
             DEC     A
-            JR      Z,V_CLS
-            JR      V_NORM
+            CALL    Z,V_CLS       ; 2: entire screen
+            JR      V_NORM        ; Unknown, ignore
 
             ; Clear from cursor to end of page
-.eraseDown: PUSH    HL
-            PUSH    DE
-            PUSH    BC
-            LD      HL,VIDEOM+PGCHRS
+.eraseDown: LD      HL,VIDEOM+PGCHRS
             LD      DE,(VPTR)
             OR      A
             SBC     HL,DE                 ; Number of characters to clear
-            LD      A,L
-            OR      H
-            JR      Z,.done               ; Cursor at end of page
-            LD      C,L
             LD      B,H
-            LD      HL,(VPTR)
-            LD      E,L
-            LD      D,H
-            INC     DE
-            LD      (HL),' '
-            DEC     BC
-            LD      A,B
-            OR      C
-            JR      Z,.done                ; There was only one character
-            LDIR
-            JR      .done
+						LD      C,L
+						EX      DE,HL
+						JR      .doFill
 
-            ; Erose from start of screen to cursor
-.eraseUp    PUSH    HL
-            PUSH    DE
-            PUSH    BC
-            LD      HL,(VPTR)
+            ; Erase from start of screen to cursor
+.eraseUp    LD      HL,(VPTR)
             LD      DE,VIDEOM
             OR      A
             SBC     HL,DE                 ; HL = number of characters to clear
-            LD      A,L
-            OR      H                     ; Zero characters?
-            JR      Z,.done
-            LD      C,L
+						INC     HL                    ; +1 to include character under cursor (VT100 spec)
             LD      B,H                   ; Count
-            LD      HL,VIDEOM
-            LD      (HL),' '
-            DEC     BC                    ; Was there only one character?
-            LD      A,C
-            OR      B
-            JR      Z,.done
-            LD      D,H
-            LD      E,L
-            INC     DE
-            LDIR                          ; Clear
-.done:      POP     BC
-            POP     DE
-            POP     HL
+						LD      C,L
+						EX      DE,HL
+
+.doFill:    CALL    FILLSP
             JR      V_NORM
-
-
 
 ; ------ V_LEFT
 ; Move one cursor position to the left.
 V_LEFT:     LD      HL,(VPTR)
             DEC     HL
             LD      (VPTR),HL
-            LD      A,(VCOL)
-            DEC     A
-            LD      (VCOL),A
+						LD      HL,VCOL
+            DEC     (HL)
             JR      V_ADJ
 
-V_UP:       CALL    _up
-            JR      V_ADJ
-
-_up:        LD      A,(VLINE)
-            DEC     A
-            LD      (VLINE),A
-            LD      HL,(VPTR)
-            LD      DE,LNCHRS
-            OR      A
-            SBC     HL,DE
-            LD      (VPTR),HL
-            RET
-
-
+; ------ V_RIGHT
+; Move the print head one character to the right.
 V_RIGHT:    LD      HL,(VPTR)
             INC     HL
             LD      (VPTR),HL
-            LD      A,(VCOL)
-            INC     A
-            LD      (VCOL),A
+						LD      HL,VCOL
+            INC     (HL)
             JR      V_ADJ        ; Adjust for line wrap, page scroll etc
 
-; ------ CALCVPT
-; Reset the VPTR value based on the [line, column] position.
-CALCVPT:    LD      A,(VLINE)
-            LD      H,0
-            LD      L,A
-            ; Multiple HL by 80 to get start of line.
-            LD      DE,VIDEOM
-            CALL    HLby80
-            LD      A,(VCOL)
-            LD      E,A
-            LD      D,0
-            ADD     HL,DE        ; Add column offset
+; ------ V_UP
+; Move cursor position one line up.
+V_UP:       CALL    _up
+            JR      V_ADJ
+
+_up:        LD      HL,VLINE
+            DEC     (HL)
+            LD      HL,(VPTR)
+            LD      DE,-LNCHRS
+            ADD     HL,DE
             LD      (VPTR),HL
             RET
 
-; ------ HLby80
-; Multiply HL by 80 and add DE
-HLby80:     LD      A,L
-            OR      H
-            JR      Z,.nomult
-            ADD     HL,HL        ; *2
-            ADD     HL,HL        ; *4
-            ADD     HL,HL        ; *8
-            ADD     HL,HL        ; *16
-            PUSH    DE
-            LD      E,L
-            LD      D,H
-            ADD     HL,HL        ; *32
-            ADD     HL,HL        ; *64
-            ADD     HL,DE        ; 64+16 = 80
-            POP     DE
-.nomult:    ADD     HL,DE        ; Add to start of video memory
+; ------ V_DOWN
+; Move down one line
+V_DOWN:     CALL    _down
+            JR      V_ADJ
+
+_down:      LD      HL,VLINE
+            INC     (HL)
+            LD      HL,(VPTR)
+            LD      DE,LNCHRS
+            ADD     HL,DE
+            LD      (VPTR),HL
             RET
 
 ; ------ V_ADJ
 ; Check the current cursor position to make sure it's in the visible window
 ; after a cursor move. If not then make suitable adjustments to make it
 ; visible.
-V_ADJ:      PUSH    HL
-
-            ; Reset keyboard state after any adjustment.
-            LD      HL,NORMAL
-            LD      (VSTATEV),HL
-
-            LD      A,(VCOL)
+V_ADJ:      LD      HL,VCOL
+            LD      A,(HL)
 
             ; If the column number is negative then we've gone past the start of the line
             BIT     7,A
@@ -1226,20 +986,19 @@ V_ADJ:      PUSH    HL
             ; Gone off the start of the row. Decrement the line count
             ; and add 80 to the column number. VPTR here will be OK.
             ADD     LNCHRS
-            LD      (VCOL),A
-            LD      A,(VLINE)
-            DEC     A
-            JR      .save
+            LD      (HL),A
+            LD      HL,VLINE
+            DEC     (HL)
+            JR      .checkline
 
 .nounder:   SUB     LNCHRS
             ; If above 80 then wrapped off the end of the line.
             JR      C,.checkline
 
             ; Off the end of the line. Move down
-            LD      (VCOL),A
-            LD      A,(VLINE)
-            INC     A
-.save:      LD      (VLINE),A
+            LD      (HL),A
+            LD      HL,VLINE
+            INC     (HL)
 
             ; Adjust line number if out of screen and scroll as necessary IF WITHIN THE SCROLL WINDOW.
 .checkline: LD      A,(VLINE)
@@ -1247,17 +1006,8 @@ V_ADJ:      PUSH    HL
             JR      Z,.nolunder
 
             ; Gone off the top of the screen. Adjust line offset down.
-            INC     A
-            LD      (VLINE),A
-            LD      A,LNCHRS           ; Increase cursor pointer by one line's worth of chars
-            LD      HL,(VPTR)
-            ADD     L
-            LD      L,A
-            LD      A,0
-            ADC     H
-            LD      H,A
-            LD      (VPTR),HL
-            JR      .checkline         ; Still off the top of the screen?
+						CALL    _down              ; Move back down 1 line (VLINE++ and VPTR += 80)
+						JR      .checkline
 
             ; Check for dropping off the bottom of the scroll region.
 .nolunder:  LD      L,A                ; Save VLINE
@@ -1266,67 +1016,86 @@ V_ADJ:      PUSH    HL
             CP      L
             JR      NZ,.noscroll       ; Can't scroll
 
-            ; One line below the scroll region. Check whether the OLD value was within the
-            ; scroll region.
+            ; One line below the scroll region. Check whether the
+            ; OLD value was within the scroll region.
             LD      A,(VOLD+2)
-            CALL    _INREGION
-            JR      NZ,.noscroll       ; NZ means outside scrollable region.
+            CALL    isInReg
+            JR      C,.noscroll       ; Carry clear = inside region!
 
             ; Dropped off the bottom of the scroll window. If the bottom of the screen contains the
             ; scroll
-            POP     HL
             CALL    V_SCRUP
             JR      V_UP
-            ; JR      V_ADJ
 
             ; Not going to scroll but make sure that we stay withing visible window.
-.noscroll:  LD      A,L
+.noscroll:  LD      A,(VLINE)
             CP      NUMLNS
             JR      C,.alldone
 
             ; Off the bottom of the screen but can't scroll.
-            DEC     A
-            LD      (VLINE),A
-            LD      HL,(VPTR)
-            LD      A,L
-            SUB     LNCHRS
-            LD      L,A
-            JR      NC,.nocarry
-            DEC     H
-.nocarry:   LD      (VPTR),HL
-            POP     HL
-            JR      V_ADJ
+						CALL    _up
 
-.alldone:   CALL    CURS_MK
-            CALL    CURS_ON
-            POP     HL
+.alldone:   CALL    V_RSTST       ; Reset state
+            JR      CURS_ON
+
+; ------ CALCVPT
+; Reset the VPTR value based on the [line, column] position. This relies on
+; VIDEOM being 256 byte aligned, which it is. It's always at the start of
+; a 16K block/bank.
+CALCVPT:    LD      A,(VCOL)
+            LD      E,A
+						LD      D,high(VIDEOM)   ; DE = VIDEOM+VCOL
+						LD      A,(VLINE)        ; Need to shift down by 80xVLINE
+            CALL    Aby80
+            LD      (VPTR),HL
             RET
 
-; ------ _INREGION
-; Check whether the value in A is within the scroll region.
-; Return Z if A is within the scroll region.
-; All registers saved.
-_INREGION:  PUSH    HL
-            LD      HL,(SCR_TOP)       ; L = TOP, H = BOTTOM
+; ------ Aby80
+; Multiply A by 80 and add DE
+; Limit A *must* be less than 50 (generally it's number of rows)
+; Destroys: A, HL
+; Returns:  HL
+Aby80:      LD    L,A       ; Save initial value
+            ADD   A,A       ; x2
+            ADD   A,A       ; x4
+            ADD   A,L       ; x5
+            LD    L,A       ; HL = A*5
+						LD    H,0
+            ADD HL,HL       ; *10
+            ADD HL,HL       ; *20
+            ADD HL,HL       ; *40
+            ADD HL,HL       ; *80
+            ADD HL,DE       ; Add base address
+      			RET
 
-            CP      L
-            JR      C,.outside         ; Above the top line
-            INC     H
+; ------ Q_INS
+; If in insert mode (VINS != 0), shift characters from VCOL..78 right by 1
+; to make room for the character NORMAL is about to write at (VPTR).
+; Preserves: AF (and BC/DE are safe inside V_PRT)
+Q_INS:      PUSH    AF
+            LD      A,(VINS)
+            OR      A
+            JR      Z,.done
 
-            CP      H
-            JR      NC,.outside         ; Above the top line
+            ; Make space for the new character on this line by moving characters right.
+						LD      HL,VCOL
+            LD      A,LNCHRS-1
+            SUB     (HL)                  ; A = 79-VCOL(number of characters on line after cursor)
+            JR      Z,.done
 
-            ; Inside the region. Return Z cleared
-            XOR     A
-            POP     HL
+            ; Need to find end of line
+						LD      C,A                   ; Number of characters to shift
+						LD      B,0
+						LD      E,A                   ; Ditto
+						LD      D,B
+						LD      HL,(VPTR)             ; Address of cursor location
+						ADD     HL,DE                 ; HL=address of last character on line
+						LD      D,H
+						LD      E,L                   ; (DEST) DE = last character on line
+						DEC     HL                    ; (SRC)  HL = last but one character on line
+						LDDR                          ; Do the copy
+.done:      POP     AF
             RET
-
-.outside:   XOR     A
-            INC     A
-            POP     HL
-            RET
-
-
 
 ; ------ CURS_MK
 ; Make a cursor character by inverting the bitmap of the current cursor location.
@@ -1334,21 +1103,22 @@ CURS_MK:    PUSH    AF
             PUSH    HL
 
             LD      HL,(VPTR)
-            LD      A,(VCURS)          ; Current stored cursor
+						LD      A,(HL)             ; Character under the cursor
+						LD      HL,VCURS           ; Current stored cursor
             CP      (HL)
             JR      Z,.nochange        ; Nothing to do
 
             ; Need to make a new bitmap cursor
-            LD      A,(HL)
-            LD      (VCURS),A
-
+            LD      (HL),A             ; Store the new cursor character
             LD      L,A
             LD      H,0
+
             ; Multiple by 16
-            ADD     HL,HL
-            ADD     HL,HL
-            ADD     HL,HL
-            ADD     HL,HL
+            ADD     HL,HL               ; x2
+            ADD     HL,HL               ; x4
+            ADD     HL,HL               ; x8
+            ADD     HL,HL               ; x16
+
             PUSH    DE
             PUSH    BC
             LD      DE,CHRSET
@@ -1369,113 +1139,59 @@ CURS_MK:    PUSH    AF
             POP     AF
             RET
 
-Q_INS:      PUSH    AF
-            LD      A,(VINS)
-            OR      A
-            JR      Z,.overwrite
-
-            ; Make space for the new character on this line by moving characters right.
-            LD      A,(VCOL)
-            CP      LNCHRS-1
-            JR      Z,.overwrite
-
-            ; Need to find end of line
-            LD      HL,(VPTR)
-            LD      E,A
-            LD      A,LNCHRS-1
-            SUB     E                     ; Number of characters that need to be shifted
-            LD      B,A                   ; The count
-            ADD     L
-            LD      L,A
-            LD      A,0
-            ADC     H
-            LD      H,A
-            LD      D,H
-            LD      E,L
-            DEC     HL
-.next:      LD      A,(HL)
-            LD      (DE),A
-            DEC     HL
-            DEC     DE
-            DJNZ    .next
-            EX      DE,HL
-            LD      (HL),' '
-.overwrite: POP     AF
-            RET
 ; ------ CURS_ON
 ; Write the real character to the cursor position, if the cursor is enabled.
 CURS_ON:    PUSH    AF
             LD      A,(VCEN)
             OR      A
-            JR      Z,.fin              ; Cursor is off
+            JR      Z,_off              ; Cursor is off
 
             PUSH    HL
-            LD      HL,(VPTR)
-            LD      (HL),$ff
-            POP     HL
-
-.fin        POP     AF
-            RET
+						LD      A,$FF
+						JR      _curs_wr
 
 ; ------ CURS_OFF
 ; Write the real character to the cursor position.
-CURS_OFF:   PUSH    HL
-            PUSH    AF
-            LD      HL,(VPTR)
-            LD      A,(VCURS)
+CURS_OFF:   PUSH    AF
+            PUSH    HL
+						LD      A,(VCURS)
+_curs_wr:   LD      HL,(VPTR)
             LD      (HL),A
-            POP     AF
             POP     HL
+_off        POP     AF
             RET
 
 ; ------ V_CTOG
 ; Toggle the cursor at the current location.
 V_CTOG:     PUSH    AF
-            LD      A,(VMASK)     ; If normal VDU output busy then NO ISR updates
-            OR      A
-            JR      Z,.fin2
-            LD      A,(VCEN)      ; Is the cursor administratively disabled?
-            OR      A
-            JR      Z,.fin2
+						PUSH    HL
+						LD      HL,(VCEN)     ; H=VMASK, L=VCEN
+            LD      A,H           ; VMASK
+            OR      A             ; Is VCEN==0 (Cursor disabled) ?
+            JR      Z,.fin
 
-            PUSH    HL
+						MAPMEM                ; Map in the video memory
             LD      HL,(VPTR)
-            MAPMEM
-            LD      A,(HL)
-            INC     A
-            JR      Z,.cursoff
-            CALL    CURS_ON
-            JR      .fin
-.cursoff:   CALL    CURS_OFF
-.fin:       CLRMEM
-            POP     HL
-.fin2:      POP     AF
+						LD      A,(HL)        ; Character at the current location
+						INC     A             ; Was (HL) == $FF (cursor currently visible)?
+						LD      A,(VCURS)     ; Preload real character (flags unaffected!)
+						JR      Z,.write      ; Yes ($FF) -> restore real character
+						LD      A,0ffh        ; No -> draw cursor glyph ($FF)
+.write:     LD      (HL),A
+            CLRMEM
+.fin:       POP     HL
+            POP     AF
             RET
 
 ; ------- V_CENABLE
 ; Store the value of 'A' as the current state of the cursor for display
 V_CENABLE:  OR       A
             LD       (VCEN),A
-            JR       NZ,.enable
-
-            ; Disable cursor. If ON then switch off
-            JR      CURS_OFF
+            JR       Z,CURS_OFF
 
             ; Enable the cursor at the current location.
-.enable:    CALL     CURS_MK
+            CALL     CURS_MK
             JR       CURS_ON
-
-; ------ NEG
-; Twos complement of HL. Does NOT preserve A. Result returned in HL
-NEG         LD      A,L
-            CPL
-            LD      L,A
-            LD      A,H
-            CPL
-            LD      H,A
-            INC     HL
-            RET
-
 
             ; DSEG
 APPPAGE:    DB      20h        ; The memory page that should be restored at the end of an operation (usually V_PTR)
@@ -1504,10 +1220,10 @@ VARG2       DB      1          ; Second modifier in an escape sequence
 ; Define the scroll region with precalculated values for scrolling.
 SCR_TOP::   DB      0
 SCR_BOT     DB      NUMLNS-1
-SCR_MTOP    DW      VIDEOM          ; First byte in the scroll region
-SCR_MBOT    DW      LASTBYTE        ; Last byte in the scroll region
-SCR_LASTL   DW      LASTBYTE-LNCHRS ; Start of last line
-SCR_MSZ     DW      PGCHRS-LNCHRS+1 ; Number of bytes to DMA to scroll the region
+SCR_MTOP    DW      VIDEOM            ; First byte in the scroll region
+SCR_MBOT    DW      LASTBYTE          ; Last byte in the scroll region
+SCR_LASTL   DW      LASTBYTE-LNCHRS+1 ; Start of last line
+SCR_MSZ     DW      PGCHRS-LNCHRS     ; Number of bytes to DMA to scroll the region
 
 ; Sequence decoding is via a simplified state machine. The state is
 ; stored in VSTATEV as a pointer to the state handler routine which

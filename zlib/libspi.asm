@@ -18,13 +18,9 @@ SPI_SBI   MACRO
 
 ; A contains SPICMD on entry
 ; SPI_SBO
-; Send the MSBit of D to the slave, leaving D shifted by one position.
+; Send the MSBit of A to the slave, leaving A rotated by one position.
 SPI_SBO   MACRO
-    local _spi_tx
-    XOR    A
-    SLA    D                ; MSB into Carry
-    RLA                     ; Move that bit into the accumulator
-_spi_tx:
+    RLCA                    ; MSB wraps into bit 0 (D0 = MOSI)
     OUT    (SPIPORT_L),A    ; Output data and clock LOW
     OUT    (SPIPORT_H),A    ; Clock high. SD car *should* have shifted out it's first bit that we can sample.
     ENDM
@@ -46,27 +42,26 @@ _CS        DB    SPICS0_E       ; SDCard 0
 ; then access fails.
 SPI_SEL:  CP    5
           JR    NC,_baddev     ; Out of range.
-          PUSH  HL
+
+					PUSH  HL
           LD    HL,_CS         ; Translate device number into chip select
           CALL  ADD8T16
           LD    A,(HL)
-          POP   HL
           LD    (DEVSEL),A
-
-          RET
+					POP   HL
+					JR    _sel_wr
 
 _baddev:  LD    A,SPICS_DS      ; Clear the device select number so requests aren't sent to wrong device.
-          LD    (DEVSEL),A
+_sel_wr:  LD    (DEVSEL),A
           RET
 
-SPI_STRT: LD    A,SPICS_DS
-          OUT   (SPICS_P),A    ; Deselect ALL devices
-          XOR   A
-          OUT   (SPIPORT_L),A  ; Data:0 CLK: 0
-
-          ; We want SPI mode 0 so clk low when we take CS active. Activate CS.
+; ------- SPI_STRT
+; Prepare SPI for use. Deselects all devices and takes clock and data low.
+; Then activates the currently selected (DEVSEL) device.
+; A not preserved.
+SPI_STRT: CALL  SPI_END        ; Deselect device and make interface idle.
           LD    A,(DEVSEL)     ; Get mask for selected device
-          OUT   (SPICS_P),A
+          OUT   (SPICS_P),A    ; Assert CS for active device
           RET
 
 SPI_INIT: ; Set clock and CS LOW (inactive)
@@ -104,15 +99,6 @@ _bsyok:   POP   BC
           OR    A              ; Carry clear
           RET
 
-; ---- SPI_END - End of a command. Clock LOW then remove CS
-SPI_END:  LD    A,0
-          OUT   (SPIPORT_L),A
-SPI_FIN:  LD    A,SPICS_DS     ; Then take CS off as well.
-          OUT   (SPICS_P),A
-          RET
-
-
-
 ; ---- SPI_CMN - Send a command with null parameter (zeros)
 SPI_CMN: LD         HL,0
          LD         DE,0
@@ -149,27 +135,42 @@ _r1w:     CALL       SPI_RXB
           JR         NZ,_r1wd
           DJNZ       _r1w
           ; Passed or timeout
-_r1wd:    DEC        A
-          SCF                   ; Clear carry without touching Z (SCF + CCF)
+_r1wd:    DEC        A          ; A is back to R1
+          OR         A          ; Clear carry
           CCF
           RET
-_cmto:    LD         A,0FFh
-          OR         A          ; NZ: callers that only test Z see a failure
+_cmto:    XOR        A          ; NZ: callers that only test Z see a failure
+					DEC        A          ; A=$FF, NZ
           SCF                   ; Carry set: the card stayed busy
           RET
 
-; ---- Send an application command
+; ---- Send an application command.
+; INPUT:  C:  Command code
+;         B:  CRC
+; OUTPUT  B: first response byte (R1) with carry clear, or A = FF with carry
+; set if the card never stopped being busy (the command is not sent).
+
 SPI_ACMD: LD         BC,00040h+55
           CALL       SPI_CMN
           LD         B,A
-          JR         SPI_END
+          ; DROP THROUGH TO SPI_END
 
-; In many cases we don't care about the received byte this optimised routine sends a byte and ignores the response.
-SPI_TXB:   EXX
-           LD     D,A        ; A contains the byte to be send. Save in H
+; ---- SPI_END - End of a command. Clock LOW then remove CS
+; INPUTS:    none
+; CLOBBERED: A
+SPI_END:  XOR   A
+          OUT   (SPIPORT_L),A
+SPI_FIN:  LD    A,SPICS_DS     ; Then take CS off as well.
+          OUT   (SPICS_P),A
+          RET
 
-           ; H: Byte to be sent
-           SPI_SBO
+; --------- SPI_TXB
+; Although SPI is notionally simultaneously inout and output (as a byte
+; is sent one is also received) in many cases we don't care about the
+; received byte this optimised routine sends a byte and ignores the response.
+; Input A: Byte to send
+; Output: No registers are changed.
+SPI_TXB:   SPI_SBO
            SPI_SBO
            SPI_SBO
            SPI_SBO
@@ -178,14 +179,10 @@ SPI_TXB:   EXX
            SPI_SBO
            SPI_SBO
            SPI_SBO
-
-           EXX
            RET
 
            ; In many cases we just need to send FF and receive a byte
-SPI_RXB:   EXX         ; L holds the byte we're receiving
-
-           LD     H,1 ; Send bit 0 from H and read the response
+SPI_RXB:   LD     H,1 ; Send bit 0 from H and read the response
            ; H: Byte to be sent
            ; L: Byte being received
            SPI_SBI
@@ -199,7 +196,6 @@ SPI_RXB:   EXX         ; L holds the byte we're receiving
            SPI_SBI
 
            LD     A,L
-           EXX
            RET
 
 SPI_RBF:  ; L holds the byte we're receiving - HL NOT SAVED
@@ -228,10 +224,9 @@ SPI_RBF:  ; L holds the byte we're receiving - HL NOT SAVED
 ;       EVEN number of bytes can be transferred. Max. 512 bytes (B=0)
 ; Outputs:
 ;   DE: Points one byte after the last received bytes.
+;   HL: Not saved
 ;   A:  Not saved
-SPI_BRD:  PUSH     HL
-
-          LD       H,1        ; Bit value to send. L holds the received byte.
+SPI_BRD:  LD       H,1        ; Bit value to send. L holds the received byte.
 _brn:     SPI_SBI
           SPI_SBI
           SPI_SBI
@@ -261,10 +256,7 @@ _brn:     SPI_SBI
           INC        DE
 
           DJNZ       _brn
-
-
-          POP      HL
-          RET
+					RET
 
 ; -- SPI_BWR
 ; Block write. Highly optimised block write function.
@@ -273,11 +265,9 @@ _brn:     SPI_SBI
 ;   B:  Number of 16 bit words to tansfers. Note this means only
 ;       EVEN number of bytes can be transferred. Max. 512 bytes (B=0)
 ; Outputs:
-;   DE: Points one byte after the last sent bytes.
+;   HL: Points one byte after the last sent bytes.
 ;   A:  Not saved
-SPI_BWR:  PUSH     DE            ; scratch pad
-
-_bwn:     LD       D,(HL)        ; Bit value to send. L holds the received byte.
+SPI_BWR:  LD       A,(HL)        ; Bit value to send. L holds the received byte.
           INC      HL
           SPI_SBO
           SPI_SBO
@@ -289,7 +279,7 @@ _bwn:     LD       D,(HL)        ; Bit value to send. L holds the received byte.
           SPI_SBO
           SPI_SBO
 
-          LD       D,(HL)
+          LD       A,(HL)
           INC      HL
 
           SPI_SBO
@@ -302,10 +292,7 @@ _bwn:     LD       D,(HL)        ; Bit value to send. L holds the received byte.
           SPI_SBO
           SPI_SBO
 
-          DJNZ       _bwn
-
-
-          POP      DE
+          DJNZ       SPI_BWR
           RET
 
           DSEG

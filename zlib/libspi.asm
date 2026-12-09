@@ -3,10 +3,11 @@ import ../zlib/defs.asm
           extrn  ADD8T16
 
           public SPI_SEL,SPI_BEG,SPI_STRT,SPI_END,SPI_FIN,SPI_INIT,SPI_ACMD,SPI_TXB
-          public SPI_RXB,SPI_RBF,SPI_CM1,SPI_CMN,SPI_BRD,SPI_BWR
+          public SPI_RXB,SPI_CM1,SPI_CMN,SPI_BRD,SPI_BWR
 
 ; SPI_SBI
-; Read a single bit into the LSB of L. H contains the value to be written to the OP port (bit 1)
+; Read a single bit into the LSB of L. H contains the value to be
+; written to the OP port (bit 1).
 SPI_SBI   MACRO
     LD     A,H
     OUT    (SPIPORT_L),A      ; Set Data with clock LOW
@@ -16,7 +17,6 @@ SPI_SBI   MACRO
     RL     L                  ; ...and from C to LSB of L
     ENDM
 
-; A contains SPICMD on entry
 ; SPI_SBO
 ; Send the MSBit of A to the slave, leaving A rotated by one position.
 SPI_SBO   MACRO
@@ -43,7 +43,7 @@ _CS        DB    SPICS0_E       ; SDCard 0
 SPI_SEL:  CP    5
           JR    NC,_baddev     ; Out of range.
 
-					PUSH  HL
+          PUSH  HL
           LD    HL,_CS         ; Translate device number into chip select
           CALL  ADD8T16
           LD    A,(HL)
@@ -70,7 +70,7 @@ SPI_INIT: ; Set clock and CS LOW (inactive)
           ; Send ~80 clock transitions
           LD    B,10
 _nidle:   CALL  SPI_RXB
-          DJNZ  _nidle
+					DJNZ  _nidle
           RET
 
 ; ---- SPI_BEG - Assert CS and then send 2x dummy bytes, discarding the results.
@@ -85,7 +85,9 @@ SPI_BEG:  LD    A,(DEVSEL)     ; Get mask for selected device
           ; Returns carry clear when the card is ready, carry set on timeout.
           PUSH  BC             ; SPI_RXB uses the alternate registers, so
           LD    BC,20000       ; BC is preserved across calls
-_bsy:     CALL  SPI_RXB
+_bsy:     PUSH  HL
+          CALL  SPI_RXB
+					POP   HL
           INC   A              ; Expect 0xFF
           JR    Z,_bsyok       ; (INC leaves carry alone: OR clears it below)
           DEC   BC
@@ -114,7 +116,9 @@ SPI_CMN: LD         HL,0
 ; C:   COMMAND
 ; Returns A = first response byte (R1) with carry clear, or A = FF with carry
 ; set if the card never stopped being busy (the command is not sent).
-SPI_CM1:  CALL       SPI_BEG
+SPI_CM1:  PUSH       HL
+          CALL       SPI_BEG
+					POP        HL
           JR         C,_cmto
           LD         A,C
           CALL       SPI_TXB
@@ -131,7 +135,7 @@ SPI_CM1:  CALL       SPI_BEG
           ; Now read bytes until we get a non-FF response
           LD         B,128
 _r1w:     CALL       SPI_RXB
-          INC        A
+					INC        A
           JR         NZ,_r1wd
           DJNZ       _r1w
           ; Passed or timeout
@@ -149,16 +153,15 @@ _cmto:    XOR        A          ; NZ: callers that only test Z see a failure
 ;         B:  CRC
 ; OUTPUT  B: first response byte (R1) with carry clear, or A = FF with carry
 ; set if the card never stopped being busy (the command is not sent).
-
 SPI_ACMD: LD         BC,00040h+55
           CALL       SPI_CMN
           LD         B,A
-          ; DROP THROUGH TO SPI_END
+          ; JR         SPI_END
 
 ; ---- SPI_END - End of a command. Clock LOW then remove CS
 ; INPUTS:    none
 ; CLOBBERED: A
-SPI_END:  XOR   A
+SPI_END:  LD    A,0
           OUT   (SPIPORT_L),A
 SPI_FIN:  LD    A,SPICS_DS     ; Then take CS off as well.
           OUT   (SPICS_P),A
@@ -181,7 +184,10 @@ SPI_TXB:   SPI_SBO
            SPI_SBO
            RET
 
-           ; In many cases we just need to send FF and receive a byte
+; --------- SPI_RXB
+; Receive a byte from the SPI device - transmit a dummy value
+; Input A: Byte to send
+; Output: HL is changed
 SPI_RXB:   LD     H,1 ; Send bit 0 from H and read the response
            ; H: Byte to be sent
            ; L: Byte being received
@@ -198,24 +204,6 @@ SPI_RXB:   LD     H,1 ; Send bit 0 from H and read the response
            LD     A,L
            RET
 
-SPI_RBF:  ; L holds the byte we're receiving - HL NOT SAVED
-
-          LD     H,1 ; Send bit 0 from H and read the response (i.e. send 8x1)
-          ; H: Constant value to write out to write a '1'
-          ; L: Byte being received
-          SPI_SBI
-          SPI_SBI
-          SPI_SBI
-          SPI_SBI
-
-          SPI_SBI
-          SPI_SBI
-          SPI_SBI
-          SPI_SBI
-
-          LD     A,L
-          RET
-
 ; -- SPI_BRD
 ; Block read. Highly optimised block read function.
 ; Inputs:
@@ -224,9 +212,10 @@ SPI_RBF:  ; L holds the byte we're receiving - HL NOT SAVED
 ;       EVEN number of bytes can be transferred. Max. 512 bytes (B=0)
 ; Outputs:
 ;   DE: Points one byte after the last received bytes.
-;   HL: Not saved
 ;   A:  Not saved
-SPI_BRD:  LD       H,1        ; Bit value to send. L holds the received byte.
+SPI_BRD:  PUSH     HL
+
+          LD       H,1        ; Bit value to send. L holds the received byte.
 _brn:     SPI_SBI
           SPI_SBI
           SPI_SBI
@@ -256,7 +245,10 @@ _brn:     SPI_SBI
           INC        DE
 
           DJNZ       _brn
-					RET
+
+
+          POP      HL
+          RET
 
 ; -- SPI_BWR
 ; Block write. Highly optimised block write function.
@@ -265,9 +257,11 @@ _brn:     SPI_SBI
 ;   B:  Number of 16 bit words to tansfers. Note this means only
 ;       EVEN number of bytes can be transferred. Max. 512 bytes (B=0)
 ; Outputs:
-;   HL: Points one byte after the last sent bytes.
+;   DE: Points one byte after the last sent bytes.
 ;   A:  Not saved
-SPI_BWR:  LD       A,(HL)        ; Bit value to send. L holds the received byte.
+SPI_BWR:  PUSH     DE            ; scratch pad
+
+_bwn:     LD       D,(HL)        ; Bit value to send. L holds the received byte.
           INC      HL
           SPI_SBO
           SPI_SBO
@@ -279,7 +273,7 @@ SPI_BWR:  LD       A,(HL)        ; Bit value to send. L holds the received byte.
           SPI_SBO
           SPI_SBO
 
-          LD       A,(HL)
+          LD       D,(HL)
           INC      HL
 
           SPI_SBO
@@ -292,7 +286,10 @@ SPI_BWR:  LD       A,(HL)        ; Bit value to send. L holds the received byte.
           SPI_SBO
           SPI_SBO
 
-          DJNZ       SPI_BWR
+          DJNZ       _bwn
+
+
+          POP      DE
           RET
 
           DSEG

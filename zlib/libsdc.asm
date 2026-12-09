@@ -21,7 +21,7 @@ import ../zlib/defs.asm
 
 
           extrn  SPI_BEG, SPI_END, SPI_INIT, SPI_ACMD, SPI_TXB, SPI_SEL
-          extrn  SPI_RXB, SPI_RBF, SPI_CM1, SPI_CMN, SPI_BRD, SPI_BWR
+          extrn  SPI_RXB, SPI_CM1, SPI_CMN, SPI_BRD, SPI_BWR
 
           ; For debug
           ; extrn  WRITE_8, WRITE_16
@@ -62,9 +62,7 @@ SD_PRES:  IN         A,(SPIIN)
           RRCA
           RRCA
           RRCA
-          AND        3
           RET
-
 
 ; ------ SD_TST
 ; Test whether the currently selected SDCard is installed.
@@ -78,13 +76,11 @@ SD_PRES:  IN         A,(SPIIN)
 SD_TST:   OR        A             ; Which drive?
           IN        A,(SPIIN)
           LD        HL,SD_STAT+2
-          JR        NZ,_sd1
-          JR        _tst1
-
-_sd1:     LD        HL,SD_STAT+5
-_tst1:    AND       (HL)          ; Device number
+          JR        Z,_tst1
+          LD        HL,SD_STAT+5  ; Move to second SD Card control block
+_tst1:    AND       (HL)          ; Mask to the correct bit in the input data for this card
           DEC       HL
-          DEC       HL
+          DEC       HL            ; Back to start of D control block
           LD        A,(HL)
           RET                     ; Do nothing if there's no card
 
@@ -92,31 +88,23 @@ _tst1:    AND       (HL)          ; Device number
 ; Select one of the SDCards (0 or 1)
 ; A: the device number. Anything other than 0 or 1 will cause no device to
 ; be selected.
-SD_SEL:   PUSH       BC
-          PUSH       HL
-          LD         B,A
-          LD         A,$FE
-          AND        B           ; Should be zero
-          JR         NZ,_baddev
+SD_SEL:   CP         2           ; Only valid devices are 0 and 2
+					JR         NC,_baddev  ; Invalid device number
+
           ; Check whether that drive contains a card
-          LD         A,B
-          CALL       SD_TST
+          PUSH       HL
+					CALL       SD_TST      ; Returns SPI device ID for selected card
+
           ; Record the requested card even if it is not present. Previously
           ; this returned without changing anything, so the following
           ; operations went to the previously selected card (a write to an
           ; absent card 1 ended up on card 0).
-          PUSH       AF          ; Z = no card
-          LD         A,B
           LD         (CUR_DEV),A
           LD         (CUR_SD),HL
-          POP        AF
-          LD         A,B
+					POP        HL
           JR         NZ,_sdsel
 _baddev:  LD         A,5         ; No card or invalid number: no chip select active
-_sdsel:   CALL       SPI_SEL
-          POP        HL
-          POP        BC
-          RET
+_sdsel:   JR        SPI_SEL      ; And do the actual SPI device activation/selection
 
 
 ; ------ SD_INIT
@@ -167,8 +155,7 @@ _doinit:  PUSH      HL              ; HL -> initialisation flag of this card
           CALL      _SCND           ; CMD8: is this a v2 card (SDHC possible)?
           CALL      _OCR
           CALL      _AINIT
-          OR        A
-          JR        Z,_ifail        ; ACMD41 did not complete (timeout or error)
+          JR        NZ,_ifail        ; ACMD41 did not complete (timeout or error)
           CALL      _OCR            ; Final OCR: CCS bit = block addressing
 
           ; Set block size to 512 bytes
@@ -225,21 +212,12 @@ _SCND:    LD         BC,8740h + 8
           LD         HL,0
           LD         DE,01AAh
           CALL       SPI_CM1
+					CALL       _RD4
 
-          LD         DE,_CMDBUF
-          LD         (DE),A
-          INC        DE
-
-          ; A contains the first R1 response byte
-          ; Next 4 bytes are the status. Read 4 bytes (2 words)
-          LD         B,2
-          CALL       SPI_BRD
-          CALL       SPI_END
-
-          LD         HL,0           ; v1 (or no answer): HCS = 0
+          LD         HL,0           ; Default: v1 (HCS = 0)
           LD         A,(_CMDBUF)
-          CP         1
-          JR         NZ,_scnd1
+          DEC        A              ; equal to 1?
+          JR         NZ,_scnd1      ; Nope so sticking with V1
           LD         A,(_CMDBUF+4)
           CP         0AAh
           JR         NZ,_scnd1
@@ -248,53 +226,56 @@ _scnd1:   LD         (_HCS),HL
           LD         HL,_CMDBUF
           RET
 
-; ----------- CMD58 --------
+; ------ _OCR (CMD58 - READ_OCR)
+; Read 4-byte OCR into _CMDBUF+1..4 (R1 in _CMDBUF+0)
 _OCR:     LD         BC,0FF40h+58
           CALL       SPI_CMN
 
-          LD         DE,_CMDBUF
+					; Read a short SPI/SDCard response - shared with _SCND
+					; Result in _CMDBUF
+_RD4:     LD         DE,_CMDBUF
           LD         (DE),A
           INC        DE
 
           ; And the next 4 response bytes
           LD         B,2
           CALL       SPI_BRD
-          CALL       SPI_END
-
-          LD         HL,_CMDBUF
-          RET
+          JR         SPI_END
 
 ; ----------- ACMD41 --------
 ; Repeats CMD55 + ACMD41 until the card leaves the idle state. Previously the
 ; argument was always 0 (HCS = 0): an SDHC card (over 2 GB) then never leaves
 ; the idle state, and the loop had no limit. Now HCS is set from the CMD8
 ; result and the loop gives up after 255 attempts (~2 s at 7.37 MHz).
-; Returns A = 1 when the card is ready, A = 0 otherwise.
+; Returns NZ if the card is not ready
+;          Z if the card is ready to use.
 _AINIT:   LD         A,255
-_ain1:    LD         (_ATRY),A
+_ain1:    LD         (_ATRY),A      ; Retry count
           CALL       SPI_ACMD       ; Prefix command
 
           ; If we didn't get success at this point then wait and retry
           LD         A,0FEh
           AND        B              ; Result from the ACMD command
-          LD         A,0
-          RET        NZ
+          RET        NZ             ; Failed so card NOT ready. Return A=0
 
-          LD         BC,0ff40h+41
+          LD         BC,0ff40h+41   ; Good response.
           LD         HL,(_HCS)
           LD         DE,0
           CALL       SPI_CM1
 
           ; Wait for zero byte
-          OR         A
+					LD         B,A            ; Save response R1 in B
           CALL       SPI_END
-          LD         A,1
-          RET        Z
+					LD         A,B
+					OR         A              ; Sets Z if R1 == 0
+          LD         A,1            ; Does NOT change Z! So RET Z returns with A=1 AND Z SET!
+          RET        Z              ; If Z then card is ready an we can return.
           CALL       _PAUSE
           LD         A,(_ATRY)
           DEC        A
           JR         NZ,_ain1
-          RET                       ; A = 0: timed out
+					INC        A              ; NZ on timeout
+          RET
 
 ; ----------- SET BLOCK SIZE --------
 ; CMD 16 - Set 512 BYTE BLOCK SIZE
@@ -302,29 +283,22 @@ _SBLK:    LD         BC,0FF40h+16
           LD         HL,0
           LD         DE,512      ; block size of 512 bytes
           CALL       SPI_CM1
-          LD         D,A
-          CALL       SPI_END
-          RET
+          JR         SPI_END
 
-_PAUSE:  PUSH  HL
-         LD    HL,0FFFh
-         JR    del_2
-         PUSH  HL
-         LD    H,001H
-del_1:   LD    L,0FFH
-del_2:   DEC   L
-         JR    NZ,del_2
-         DEC   H
-         JR    NZ,del_1
-         POP   HL
-         RET
+; ---- _PAUSE
+; Simple ~7.6 ms delay loop (at 7.37 MHz).
+_PAUSE:     LD      H,$0F
+.del_1:     LD      L,$FF
+.del_2:     DEC     L
+            JR      NZ,.del_2
+            DEC     H
+            JR      NZ,.del_1
+            RET
 
 
 ; ----------- WRITE BLOCK -----------
 ; SDCard address is a 512byte sector number which needs to be scaled up to
-; a byte address. Eventually the scaling will depend on the SDCard formats
-; supported. Right now we only support the original cards which have a
-; byte addressing scheme.
+; a byte address for older cards.
 ;
 ; ALL WRITES ARE 512 BYTES!!!
 ;
@@ -339,115 +313,114 @@ SD_WBLK:  CALL       SD_INIT        ; Writes did not initialise the card: if the
                                     ; SW) the card was still idle, rejected the command
                                     ; and the error was lost. SD_INIT preserves BC, DE
                                     ; and HL and does nothing if already initialised.
-          CALL       _PRSNT         ; No card selected: do nothing
-          JR         NZ,_wrgo
+          CALL       _PRSNT         ; Check whether the card is present.
+          JR         NZ,.wrgo
           DEC        A              ; A = FF, NZ
           RET
-_wrgo:    CALL       SCL_AD
+
+					; There is a card - we can try and do the write.
+.wrgo:    CALL       SCL_AD         ; Scale the address for the card type
           PUSH       BC             ; Save buffer address
           ; Send command...
-          LD         BC,0FF40h + 24
+          LD         BC,0FF40h + 24 ; CMD24 (WRITE_BLOCK)
           CALL       SPI_CM1
 
+					; The sector address has now be sent so HLDE are now available.
           OR         A
-          LD         H,A            ; R1 as the error code if aborted
-          JR         NZ,_abrt_wr
+					JR         NZ,.werr
 
           ; Wait for ready (read FF byte from SD card). Previously unbounded.
           LD         DE,8000
-_a:       CALL       SPI_RXB
+.loop2:   CALL       SPI_RXB        ; Doesn't need HL saved in this case.
           INC        A
-          JR         Z,_wrrdy
+          JR         Z,.wrrdy
           DEC        DE
           LD         A,D
           OR         E
-          JR         NZ,_a
+          JR         NZ,.loop2
           DEC        A              ; A = FF: timed out
-          LD         H,A
-          JR         _abrt_wr
-_wrrdy:
-          ; Send the start token
-          LD         A,0FEh
+
+.werr:    POP        DE
+          JR         _blkdn
+
+.wrrdy:
+					LD         A,0FEh         ; Send the start token for CMD24
           CALL       SPI_TXB
 
           ; Write out the block...
           LD         B,00h          ; 256x2 bytes
-          POP        HL             ; Get the block address back but into HL where we can use it.
+          POP        HL             ; Get the buffer address back but into HL where we can use it.
           CALL       SPI_BWR
 
           ; 2 byte CRC (NOT USED)
-          CALL       SPI_RXB
-          CALL       SPI_RXB
+          CALL       SPI_RXB        ; Don't save HL
+          CALL       SPI_RXB        ; Don't save HL
 
           ; Next inbound byte is the response code
-          CALL       SPI_RXB
-          AND        1Fh
-          CP         5
-          LD         H,A
-          ; End of command
-_ec:      CALL       SPI_END
-          LD         A,H
-          ; Returning Z flag set if we got the expected result.
-          CP         5
-          RET
+          CALL       SPI_RXB        ; Don't save HL
+          SUB        5
+          JR         _blkdn
 
-_abrt_wr: POP        BC
+.abrt_wr: POP        BC             ; Dsicard saved buffer address
           CALL       SPI_END
           LD         A,H
           OR         A              ; NZ: error (A = R1 or FF)
           RET
 
 ; ----------- READ BLOCK -----------
-; SDCard address is a 512byte sector number which needs to be scaled up to
-; a byte address. Eventually the scaling will depend on the SDCard formats
-; supported. Right now we only support the original cards which have a
-; byte addressing scheme.
-; HL  - SD address upper word...
-; DE  - SD address lower word...
-; BC  - Target buffer
+; SDCard address is a 512byte sector number. For older cards this needs
+; top be scaled up to a byte address. Newer cards are unchanged - they use
+; 512  yte sector addresses unchanged.
+; Inputs: HL  - SD address upper word...
+;         DE  - SD address lower word...
+;         BC  - Target buffer
+; Return: A=0, Z set for success
+;         A!=0, Z clear for fail
 SD_RBLK:  CALL       _PRSNT             ; Presence of the SELECTED card
           JR         NZ,_rdgo           ; (previously always checked card 0)
           DEC        A                  ; No card: A = FF, NZ
           RET
-_rdgo:
-          CALL       SCL_AD
+
+_rdgo:    CALL       SCL_AD
           PUSH       BC                 ; Address of buffer to receive data
           LD         BC,0FF40h + 17     ; Command code
           CALL       SPI_CM1
           OR         A                  ; R1 not 0: the card rejected the command.
-          JR         NZ,_rderr          ; Previously we waited for the token forever.
+          JR         NZ,.rderr          ; Previously we waited for the token forever.
 
           ; Wait for the FE data token. While the card prepares the block it
           ; sends FF; a 0000xxxx byte is an error token. Limit ~0.4 s.
-          LD         DE,8000
-_tok1:    CALL       SPI_RBF           ; Don't care about HL
-          CP         0FEh
-          JR         Z,_gtok
-          CP         0FFh
-          JR         NZ,_rderr          ; Error token (returned as is)
-          DEC        DE
+          LD         DE,8000            ; Limit the number of non-ready codes accepted (timeout)
+.tok1:    CALL       SPI_RXB            ; Don't care about HL
+					INC        A                  ; $FF means not read so retry
+					JR         Z,.loop
+					INC        A                  ; $FE means ready for transfer
+					JR         Z,.gtok
+					JR         .rderr
+
+.loop:    DEC        DE
           LD         A,D
           OR         E
-          JR         NZ,_tok1
+          JR         NZ,.tok1
           DEC        A                  ; A = FF: timed out
 
-_rderr:   POP        DE                 ; Discard the buffer address
-          LD         H,A
-          CALL       SPI_END
-          LD         A,H
-          OR         A                  ; NZ and A = error code
-          RET
+					; Anything else is an error - recreate the token returned
+.rderr:   POP        DE                 ; Discard the buffer address
+					JR         _blkdn
 
-_gtok:    POP        DE                ; Where to write the data
-
+.gtok:    POP        DE                ; Where to write the data
           ; Block read 512byte block
-_nrb:     LD         B,0               ; Number of 16 bit words to read. Read 256x2 bytes
+          LD         B,0               ; Number of 16 bit words to read. Read 256x2 bytes
           CALL       SPI_BRD
-          CALL       SPI_RBF           ; CRC (2 bytes, unused): reading it leaves the
-          CALL       SPI_RBF           ; card ready for the next command
+          CALL       SPI_RXB           ; CRC (2 bytes, unused): reading it leaves the
+          CALL       SPI_RXB           ; card ready for the next command
+					XOR        A                 ; Z and A = 0: success
 
+					; Exit shared with block write (SD_BWRT)
+_blkdn:   LD         H,A
           CALL       SPI_END
-          XOR        A                 ; Z and A = 0: success
+					LD         A,H
+					OR         A
           RET
 
 ; _PRSNT: Z if the selected card (CUR_SD) is not present.
@@ -462,17 +435,19 @@ _PRSNT:   PUSH       HL
           RET
 
 ; -------------- SCALE BLOCK ADDRESS ------------
-; This library currently only supports the original byte addressed SDCards with a maximum
-; size of 4GB. The address accepted by the API is a 512 byte sector address so need to
-; left shift 9 bits.
-SCL_AD:  PUSH  HL      ; SDHC/SDXC card (flag 2): the command takes the
+; Take a 512 byte sector address. If there's an SDHC/SDXC card installed
+; then the address to use in requests is the sector address. If it's an
+; older card then need to convert to a byte offset adress (mult 512).
+; Inputs: HLDE - 32 bit sector number
+;
+SCL_AD:  PUSH  HL          ; SDHC/SDXC card (flag 2): the command takes the
          LD    HL,(CUR_SD) ; block number as is, unscaled.
          INC   HL
          LD    A,(HL)
          POP   HL
          CP    2
-         RET   Z
-         LD    H,L     ; Multiple by 256
+         RET   Z           ; It's an SDHC Card so no scaling required
+         LD    H,L         ; Convert to a byte address for older cards.
          LD    L,D
          LD    D,E
          LD    E,0
@@ -492,10 +467,10 @@ CUR_SD   DW    SD_STAT   ; Points to current SD_STAT block (card 0 by default)
 CUR_DEV  DB    0         ; Current SDCard (default to card zero)
 SD_STAT  DB    0         ; SDCard 1 SPI device ID
          DB    0         ; Set to !0 once initialised
-         DB    SDC0_PR   ; Bit mask for this card's presense
+         DB    SDC0_PR   ; Bit mask for this card's presense (from input port 64h)
          DB    1         ; SDCard 2 SPI device ID
          DB    0         ; Set to !0 once initialised
-         DB    SDC1_PR   ; Bit mask for this card's presense
+         DB    SDC1_PR   ; Bit mask for this card's presense (from input port 64h)
 
 ; _CMDBUF - small buffer for short command responses that can be returned to the caller.
 _CMDBUF:   DEFS     10      ; For short response data

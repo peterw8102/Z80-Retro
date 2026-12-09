@@ -299,7 +299,11 @@ LD_SDRD:  CALL   SDMPADD
 ;   HLDE is the raw **SECTOR ADDRESS** (32 bits)
 ;   B is the physical SDCard to read.
 ;
-; The result will be written to the currently defined DMA address
+; The result will be written to the currently defined DMA address.
+;
+; The succes/fail for the read is returned in A and the Z flag.
+; A=0,  Z set   - Read successful
+; A!=0, Z clear - Read failed
 LD_RWRD:  ; A direct read bypasses the CP/M cache: write anything pending
           ; first so the data read is up to date.
           PUSH   HL

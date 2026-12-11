@@ -34,41 +34,8 @@ endif
 ;
 ; The output buffer must have been set with a call to A_DSKDM
 SD_BKRD:  ; Translate the logical address into an SDCard address we can use.
-if IS_TRACE
-          PUSH   HL
-          PUSH   AF
-          LD     HL,_m19
-          CALL   PRINT_LN
-          POP    AF
-          POP    HL
-          CALL   _showlog
-endif
           LD     B,0        ; It's a read operation so need the data.
           CALL   prep
-
-if IS_DEBUG
-          ; Display resolved address
-          ;---------------- DEBUG ---------------
-          PUSH   HL
-          PUSH   AF
-          LD     HL,_m9
-          CALL   PRINT
-          LD     A,(SDCARD)
-          CALL   WRITE_8
-          LD     A,':'
-          RST    08h
-          LD     HL,(SECTOR+2)
-          CALL   WRITE_16
-          LD     A,':'
-          RST    08h
-          LD     HL,(SECTOR)
-          CALL   WRITE_16
-          CALL   NL
-          POP    AF
-          POP    HL
-          ;---------------- DEBUG ---------------
-endif
-
 
           ; Get the right block into a buffer area. BC points to the loaded
           ; block on return.
@@ -80,14 +47,6 @@ endif
           CALL   cpout
           XOR    A          ; Z and A = 0: success
           RET
-
-if IS_DEBUG
-_m9       DEFB   'SDCard Sector Address: ',0
-endif
-
-if IS_TRACE
-_m19      DEFB   '------------- READ ------------',0
-endif
 
 ; --------- HLDE contains the virtual drive and offset in 128 byte blocks:
 ;   +------------+------------+------------+------------+
@@ -108,41 +67,7 @@ endif
 ;
 ; The output buffer must have been set with a call to A_DSKDM
 SD_BKWR:  ; Translate the logical address into an SDCard address we can use.
-if IS_TRACE
-          PUSH   HL
-          PUSH   AF
-          LD     HL,_m20
-          CALL   PRINT
-          LD     A,B
-          CALL   WRITE_8
-          CALL   NL
-          POP    AF
-          POP    HL
-          ; CALL   _showlog
-endif
           CALL   prep
-
-if IS_DEBUG
-          ;---------------- DEBUG ---------------
-          PUSH   HL
-          PUSH   AF
-          LD     HL,_m9
-          CALL   PRINT
-          LD     A,(SDCARD)
-          CALL   WRITE_8
-          LD     A,':'
-          RST    08h
-          LD     HL,(SECTOR+2)
-          CALL   WRITE_16
-          LD     A,':'
-          RST    08h
-          LD     HL,(SECTOR)
-          CALL   WRITE_16
-          CALL   NL
-          POP    AF
-          POP    HL
-          ;---------------- DEBUG ---------------
-endif
 
           ; Get the right block into a buffer area. BC points to the loaded
           ; block on return.
@@ -156,48 +81,15 @@ endif
           LD     A,(SLOT)
           CALL   MARK
 
-if IS_DEBUG
-          ;---------------- DEBUG ---------------
-          PUSH   AF
-          PUSH   BC
-          PUSH   HL
-          LD     HL,_m14
-          CALL   PRINT
-          LD     HL,DIRTY
-          LD     B,NUMSECT
-_nxtdrt2: LD     A,(HL)
-          CALL   WRITE_8
-          LD     A,':'
-          RST    08h
-          INC    HL
-          DJNZ   _nxtdrt2
-          CALL   NL
-          POP    HL
-          POP    BC
-          POP    AF
-          ;---------------- DEBUG ---------------
-endif
-
           ; Purge data to disk. NOTE: This may seem inefficient at the moment
           ; but I'm aiming for a write cache model to avoid CP/M writing the
           ; same sector to the SDCard 4 times to write each of the 4 contained
           ; 128 byte CP/M sectors.
           LD     A,(WRT_MDE)
           DEC    A             ; If it was 1 then purge.
-          JR     NZ,_defer
-          XOR    A
-          JR     SD_PRG        ; Returns the write result (A=0 ok, 1 error)
-
-_defer:   XOR    A             ; Z and A = 0: success
+					JR     Z,SD_PRG      ; Returns the write result (A=0 ok, 1 error)
+          XOR    A             ; Z and A = 0: success
           RET
-
-if IS_DEBUG
-_m14:     DEFB   'DIRTY PAGES: ',0
-_m16:     DEFB   'Purge complete...',0
-endif
-if IS_TRACE
-_m20      DEFB   '------------- WRITE------------',0
-endif
 
 ; -------- MARK --------
 ; Mark the cache page referenced in A as DIRTY by setting the matchng
@@ -239,48 +131,31 @@ _prgok:   INC     HL          ; Next IDX
           OR      A
           JR      Z,_prgret   ; Don't invalidate the cached data
 
-if IS_DEBUG
-          LD      HL,_m13
-          CALL    PRINT_LN
-endif
-
           ; Invalidate all stored data and force reload from device.
           PUSH    BC          ; C = write result (the LDIRs clobber it)
           LD      HL,META
           LD      DE,META+1
-          LD      A,2
-          LD      (HL),A
+          LD      (HL),2
           LD      BC,METASZ * NUMSECT - 1   ; Was N: wrote one byte too many (into LRU)
           LDIR
 
           ; Pages that could not be written are dropped: they no longer
           ; belong to any sector and must not be written later.
-          LD      HL,DIRTY
-          LD      B,NUMSECT
-_clrdrt:  LD      (HL),0
-          INC     HL
-          DJNZ    _clrdrt
-
+					; Clear DIRTY and CACHE together in one LDIR
+					;    REQUIRESL DIRTY sits right before CACHE - don't change order!
           ; Clear entire cache area to zero so there's no data laying around
-          LD      HL,CACHE
-          LD      DE,CACHE+1
-          XOR     A
-          LD      (HL),A
-          LD      BC,SECTSZ * NUMSECT - 1   ; Was N: wrote one byte too many
+          LD      HL,DIRTY
+          LD      DE,DIRTY+1
+          LD      (HL),0
+          LD      BC,NUMSECT + (SECTSZ * NUMSECT) - 1   ; Was N: wrote one byte too many
           LDIR
           POP     BC
 _prgret:  LD      A,C
           OR      A
           RET
 
-if IS_DEBUG
-_m12      DEFB    'Purging dirty pages...',0
-_m13      DEFB    'Flushing stored cache data',0
-endif
-
 ; -------- SD_STAT --------
-; Copy out the disk stats to the buffer proviced (if not null). If B is zero
-; then also clear the stats after they are copied.
+; Copy out the disk stats to the buffer provided (if not null).
 ; INPUTS:  HL  - Points to buffer to receive stats (or zero for no copy)
 ;          B   - if not zero then clear the stats after the copy
 ; HL,A not preserved
@@ -352,25 +227,33 @@ _cino:    POP     HL
           POP     BC
           RET
 
+; ----- PURGONE  ------
+; Purge data in page 'A'. Data is written to the SDCard and the DIRTY flag cleared
+; INPUTS: HL   - Points to the dirty flag
+;         A    - Cache page number
+; OUTPUT: Z set on success (DIRTY[A] cleared); NZ on write failure.
+;         All registers preserverd.
+PURGONE:
+					EX     DE,HL     ; DE = DIRTY[A]
+          LD     HL,IDX
+					RLCA              ; SLOT# Ax2
+					RLCA              ; SLOT# Ax4
+          CALL   ADD8T16    ; HL=Get the IDX slot. HL points to the pointers to the data we want
+
+					; At this point:
+					;   HL = IDX[A]
+					;   DE = DIRTY[A]
+					; Drop through to DOPURG
+
 ; -------- DOPURG --------
 ; Purge cache page 'C' to SDCard.
 ; INPUTS:  HL  - Points to IDX entry
 ;          DE  - Points to the dirty marker which needs to be cleared
-; A not preserved
+; OUTPUT:  Z set on success (DIRTY cleared); NZ on write failure.
+; Preserves: BC, DE, HL (clobbers AF)
 DOPURG:   PUSH    BC
           PUSH    DE
           PUSH    HL
-
-if IS_DEBUG
-          PUSH    HL
-          LD      HL,_m15
-          CALL    PRINT
-          POP     HL
-          PUSH    HL
-          CALL    WRITE_16
-          CALL    NL
-          POP     HL
-endif
 
           LD      E,(HL)         ; Load META data pointer from IDX
           INC     HL
@@ -384,179 +267,69 @@ endif
           POP     HL
           POP     DE
           JR      NZ,_dpfail     ; If the write failed the page stays dirty
-          XOR     A              ; (it used to be marked clean BEFORE writing and
           LD      (DE),A         ; the error ignored: the data was lost)
 _dpfail:  POP     BC
           RET
 
-if IS_DEBUG
-_m15      DEFB    'Purge to disk. PAGE: ',0
-endif
-
 ; -------- PURGE --------
-; Write the data pointed to by BC (CACHE[]) to the sector address
+; Write the 512 byte buffer pointed to by BC (CACHE[]) to the sector address
 ; pointed to by HL (META[]). Purge dirty data to the SDCard for a single
 ; cache entry.
-; INPUTS: BC    - Address of data
+; INPUTS: DE    - Address of data
 ;         HL    - Points to the meta data block (SDCard number then 4 byte sector address)
+; OUTPUT:
 ; Registers NOT preserved
 PURGE:   LD     A,(HL)    ; SDCard number
          CALL   SD_SEL    ; And select it...
 
+				 EX     DE,HL
+				 LD     HL,ST_WRITE
+         CALL   INC64
+         EX     DE,HL
+
+				 ; Load the SDCard address
          INC    HL
          LD     E,(HL)    ; Low 16 bits of SDCard sector address
          INC    HL
          LD     D,(HL)
-         PUSH   DE
          INC    HL
-         LD     E,(HL)    ; High 16 bits of SDCard sector address
+         LD     A,(HL)    ; High 16 bits of SDCard sector address
          INC    HL
-         LD     D,(HL)
-         EX     DE,HL
-         POP    DE        ; Address data loaded (HLDE). BC already contains buffer address
-         CALL   SD_WBLK
-         PUSH   AF        ; Z if the card accepted the block
+         LD     H,(HL)
+				 LD     L,A
+         JR     SD_WBLK
 
-         ; Update stats
-         LD     HL,ST_WRITE
-         CALL   INC64
-         POP    AF
-         RET
-
-; ----- PURGONE  ------
-; Purge data in page 'A'. Data is written to the SDCard and the DIRTY flag cleared
-; INPUTS: HL   - Points to the dirty flag
-;         A    - Cache page number
-PURGONE:  PUSH   HL
-if IS_DEBUG
-          PUSH   AF
-          LD     HL,_m1
-          CALL   PRINT
-          POP    AF
-          PUSH   AF
-          CALL   WRITE_8
-          CALL   NL
-          POP    AF
-endif
-          LD     HL,IDX
-          OR     A
-          JR     Z,_fndisx  ; Zero slot so save the arithmatic
-          RLCA              ; Multiple slot number by 4 (size of IDX record)
-          RLCA
-          CALL   ADD8T16    ; Get the IDX slot. HL points to the pointers to the data we want
-_fndisx:  LD     E,(HL)     ; Address of the metadata
-          INC    HL
-          LD     D,(HL)
-          INC    HL
-          LD     C,(HL)     ; Address of the data cache
-          INC    HL
-          LD     B,(HL)
-          INC    HL
-          EX     DE,HL      ; BC=cache data area, HL=Mata data slot
-          CALL   PURGE
-          POP    HL
-          RET    NZ         ; Failed: the page stays dirty
-          LD     (HL),0     ; Written: no longer dirty (it was never cleared and
-          RET               ; got written again later with stale data)
-
-if IS_DEBUG
-_m1:      DEFB   'PURGE ONE PAGE: ',0
-endif
-
-; ---- cpout
-; Copy the data from the loaded, cached block into the application
-; space 128 byte buffer. The buffer must have been set via a call to
-; the A_DSKDM services API.
-cpout:  LD     BC,(SLOTADD)
-
-if IS_DEBUG
-        ; ------------- DEBUG --------------
-        LD     HL,_m3
-        CALL   PRINT
-        LD     A,(DMA_PAGE)
-        CALL   WRITE_8
-        LD     A,':'
-        RST    08h
-        LD     HL,(DMA_ADDR)
-        CALL   WRITE_16
-        LD     A,' '
-        RST    08h
-        LD     H,B
-        LD     L,C
-        CALL   WRITE_16
-        ; ------------- DEBUG --------------
-endif
-
-        BANK   1,(DMA_PAGE)  ; Get the buffer page into bank 1
-        BANK   2,(DMA_PG2)   ; and the next one into bank 2 in case the buffer
-                             ; crosses a 16K boundary
-        LD     A,(SCT_OFF)   ; Add blk offset to base in BC
-        CALL   calcoff       ; HL points to the start of the 128 bytes wanted
-
-if IS_DEBUG
-        ; ------------- DEBUG --------------
-        PUSH   AF
-        PUSH   HL
-        LD     A,'-'
-        RST    08h
-        LD     A,'>'
-        RST    08h
-        CALL   WRITE_16
-        CALL   NL
-        POP    HL
-        POP    AF
-        ; ------------- DEBUG --------------
-endif
-
-        LD     DE,(DMA_ADDR) ; Where to put the data
-        LD     BC,APPSZ      ; Number of bytes to copy
+; ---- cpout / cpin
+; Copy 128-byte CP/M record between CACHE[SLOT]+SCT_OFF and mapped application DMA buffer.
+; Size: 38 bytes combined (was 62 bytes — saves 24 bytes!)
+cpout:  CALL   _cpst
         LDIR                 ; Copy the data
         RET
 
-if IS_DEBUG
-_m3     DEFB 'Copy Out: ',0
-endif
-
-; ---- cpin
-; Copy the data into the loaded, cached block from the application
-; space 128 byte buffer. The buffer must have been set via a call to
-; the A_DSKDM services API.
-cpin:   BANK   1,(DMA_PAGE)  ; Get the buffer page into bank 1
-        BANK   2,(DMA_PG2)   ; Next page (buffer crossing 16K)
-        LD     A,(SCT_OFF)   ; Add blk offset to base in BC
-        LD     BC,(SLOTADD)
-
-if IS_DEBUG
-        PUSH   AF
-        PUSH   HL
-        LD     HL,_m18
-        CALL   PRINT
-        LD     H,B
-        LD     L,C
-        CALL   WRITE_16
-        CALL   NL
-        POP    HL
-        POP    AF
-endif
-
-        CALL   calcoff       ; HL points to the start of the 128 bytes wanted
-
-        LD     DE,(DMA_ADDR) ; Where to get the data
+cpin:   CALL   _cpst
         EX     DE,HL         ; Change direction
-        LD     BC,APPSZ      ; Number of bytes to copy
         LDIR                 ; Copy the data
         RET
 
-if IS_DEBUG
-_m18    DEFB   'Start of SDCard buffer: ',0
-endif
+_cpst:  BANK    1,(DMA_PAGE)    ; Map DMA page into bank 1
+        BANK    2,(DMA_PG2)     ; Map next page into bank 2 (handles 16K boundary crossing)
+        LD      BC,(SLOTADD)
+        LD      A,(SCT_OFF)
+        CALL    calcoff         ; HL = SLOTADD + (SCT_OFF * 128)
+        LD      DE,(DMA_ADDR)   ; DE = application DMA buffer address
+    		LD      BC,APPSZ        ; Number of bytes to copy
+        RET
 
 ; ----- prep -----
 ; Split out the data in HLDE into the information needed by this call and
 ; store in working data area (SCT_OFF, SDCARD, SECTOR+4). These values are also
-; returned in registers as:
-;    HLDE:    SDCard 512byte sector address
-;    A:       The physical SDCard number
+; returned in registers:
+; INPUTS: HLDE   - Sector address
+;         B      - 00: deferable write or a read,
+;                  01: non-deferable (directory) write - purge data
+;                  02: first write to unallocated block (no read required)
+; OUTPUT: HLDE:  - SDCard 512byte sector address
+;         A:     - The physical SDCard number
 prep:     LD     A,B
           LD     (WRT_MDE),A  ; Save the write mode
           LD     A,11b
@@ -570,9 +343,6 @@ prep:     LD     A,B
           SRL    D
           RRA
           LD     E,A
-          LD     A,3Fh
-          AND    D             ; Make sure it's not out of scope
-          LD     D,A
 
           ; Convert to an ABSOLUTE address we can use to access
           ; the SDCard.
@@ -596,81 +366,27 @@ primebuf:  CALL    getslot         ; BC receiving buffer address
            JR      C,_pberr        ; Could not free a cache slot
            LD      (SLOTADD),BC    ; The cached block address
 
-if IS_DEBUG
-           ; ----------------- DEBUG ----------------
-           PUSH   HL
-           PUSH   AF
-           LD     HL,_m6
-           CALL   PRINT
-           LD     A,(SLOT)
-           CALL   WRITE_8
-           LD     A,':'
-           RST    08h
-           LD     HL,(SLOTADD)
-           CALL   WRITE_16
-           CALL   NL
-           POP    AF
-           POP    HL
-           ; ----------------- DEBUG ----------------
-endif
-
            JR     Z,_pbmiss
            XOR    A                ; Already loaded
            RET
 
-_pbmiss:
-if IS_DEBUG
-           ; ----------------- DEBUG ----------------
-           PUSH   AF
-           PUSH   HL
-           LD     HL,_m7
-           CALL   PRINT_LN
-           POP    HL
-           POP    AF
-
-           LD      HL,_m2
-           CALL    PRINT
-           LD      A,(SDCARD)
-           CALL    WRITE_8
-           LD      A,':'
-           RST     08h
-           LD      HL,(SECTOR+2)
-           CALL    WRITE_16
-           LD      A,':'
-           RST     08h
-           LD      HL,(SECTOR)
-           CALL    WRITE_16
-           LD      A,'-'
-           RST     08h
-           LD      A,'>'
-           RST     08h
-           LD      H,B
-           LD      L,C
-           CALL    WRITE_16
-           CALL    NL
-           ; ----------------- DEBUG ----------------
-endif
            ; If the access mode is '2' then no need to do a
            ; read before write.
-           LD      A,(WRT_MDE)
+_pbmiss:   LD      A,(WRT_MDE)
            CP      2             ; Write to new block
            JR      NZ,_loadchc
 
-           ; First write to an unallocated sector so fill
-           ; with zeroes and return.
-           LD     HL,ST_CLN
+           ; Fill new cache block with zeroes and return
+           LD     HL,ST_CLN   ; Increment the clean counter.
            CALL   INC64
-
-           LD     H,B
-           LD     L,C
+           LD     H,B         ; The slot address.
+					 LD     L,C
            LD     D,H
            LD     E,L
            LD     (HL),0
            INC    DE
-           PUSH   BC          ; Save address of buffer
-           LD     BC,511      ; Size of buffer
+           LD     BC,511      ; Size of buffer excluding last byte
            LDIR               ; Clear
-           POP    BC
            XOR    A
            RET
 
@@ -679,10 +395,8 @@ _loadchc:  LD      A,(SDCARD)
            CALL    SD_SEL
 
            ; Update read stats
-           PUSH    BC
            LD      HL,ST_READ
            CALL    INC64
-           POP     BC
 
            ; Buffer address is in BC. Need the SDCard address
            LD      DE,(SECTOR)
@@ -690,31 +404,22 @@ _loadchc:  LD      A,(SDCARD)
 
            CALL    SD_INIT
            CALL    SD_RBLK         ; Get the SDCard data
-           LD      HL,(SLOTADD)    ; The cached block address
            RET     Z               ; A = 0: success
 
            ; The read failed. The entry used to stay tagged with the new
            ; sector while holding another sector's data, and later accesses
            ; took it as valid. Invalidate it (card 2 = never matches).
            LD      A,(SLOT)
-           RLCA                    ; x4: size of an IDX entry
-           RLCA
-           LD      HL,IDX
+					 LD      B,A
+					 ADD     A,A             ; x2
+					 ADD     A,A             ; x4
+					 ADD     A,B             ; x5
+           LD      HL,META
            CALL    ADD8T16
-           LD      E,(HL)          ; Pointer to this entry's META
-           INC     HL
-           LD      D,(HL)
-           LD      A,2
-           LD      (DE),A
-_pberr:    LD      A,1
-           OR      A               ; NZ: error
+           LD      (HL),2
+_pberr:    XOR     A
+           INC     A               ; NZ: error
            RET
-
-if IS_DEBUG
-_m2        DEFB    "Load Address: ",0
-_m6        DEFB    "Cache slot: ",0
-_m7        DEFB    "Load from SDCard",0
-endif
 
 ; ------- getslot -------
 ; Find a slot in the cache to be used for new data.
@@ -728,28 +433,7 @@ endif
 ;               - Retrieved from memory
 ; OUTPUT: BC    - Address of the 512 byte buffer to be used
 getslot:  CALL  _chkcach
-
-if IS_DEBUG
-          ; --------------- DEBUG ------------
-          PUSH  AF
-          PUSH  HL
-          JR    Z,_xx1
-          LD    HL,_m4
-          CALL  PRINT_LN
-_xx1:     POP   HL
-          POP   AF
-          ; --------------- DEBUG ------------
-endif
           RET   NZ         ; Found. BC already set
-
-if IS_DEBUG
-          ; --------------- DEBUG ------------
-          PUSH  HL
-          LD    HL,_m5
-          CALL  PRINT_LN
-          POP   HL
-          ; --------------- DEBUG ------------
-endif
 
           ; Reuse an existing slot. Choose by the contents of the
           ; LRU array. The entry with the highest value is the least
@@ -759,9 +443,7 @@ endif
 
           ; At this point 'A' is the best slot to re-use
           ; Copy the current target into this slots meta data area
-          CALL  cpymeta
-
-          LD    A,(SLOT)
+          CALL  cpymeta    ; A preserved
           CALL  up_lru
 
           LD    A,(SLOT)
@@ -769,26 +451,21 @@ endif
           XOR   A          ; Z: needs loading. Carry = 0
           RET
 
-if IS_DEBUG
-_m4       DB    "Found in cache",0
-_m5       DB    "Not found in cache",0
-endif
-
 ; ----- cycslt -----
-; Find the least recently used cache entry and reuse it. If the page is DIRTY
-; then purge data from memory to the SDCard before reuse.
-; INPUTS:   none
-; OUTPUTS:  C   - Slot number to use
-; A is NOT preserved
-;
+; Pick highest-LRU slot; if dirty, purge it. If purge fails, demote its LRU to 0
+; (keeping it dirty) and try the next-oldest slot (up to NUMSECT attempts).
+; OUTPUT: A = chosen slot (also in SLOT), Carry clear; or Carry set if all slots unpurgeable.
 cycslt:   PUSH  HL
           PUSH  DE
           PUSH  BC
-          LD    HL,LRU
-          XOR   A
-          LD    D,A        ; Max value so far seen
-          LD    E,A        ; Slot we're looking at
-          LD    C,A        ; Best slot so far
+
+					LD    A,NUMSECT  ; Max attempts. If we exceed this then all slot are both dirty and can't be purged.
+					LD    (CY_MAX),A ; Save the try counter.
+
+					; Pass 1: find overall highest-LRU slot
+_cytry:   LD    HL,LRU
+					LD    DE,$0000   ; D = max LRU seen (0), E = current slot (0)
+          LD    C,E        ; Best slot so far
           LD    B,NUMSECT  ; Number of slots to test
 _nxtlru:  LD    A,(HL)
           CP    D          ; Is this value >= max so far?
@@ -807,79 +484,53 @@ _wrs:     INC   HL         ; Next LRU entry
           LD    A,(HL)     ; Get the dirty flag
           OR    A
           LD    A,C        ; Get the slot back into A
-          CALL  NZ,PURGONE
+          CALL  NZ,PURGONE ; Try to flush dirty slot (returns Z if clean/flushed)
           JR    Z,_cyok
 
-          ; The dirty page could not be written: do not reuse it (its data
-          ; would be lost). Use the least recently used CLEAN page instead;
-          ; only if every page is dirty is an error returned. This way a
-          ; persistent write error does not leave CP/M without a cache
-          ; (previously it could not even reload the CCP).
-          XOR   A
-          LD    (CY_MAX),A
-          LD    C,0FFh        ; None yet
-          LD    E,0           ; Page being checked
-          LD    HL,LRU
-          LD    B,NUMSECT
-_cyfnx:   PUSH  HL
-          LD    HL,DIRTY
-          LD    A,E
-          CALL  ADD8T16
-          LD    A,(HL)
-          POP   HL
-          OR    A
-          JR    NZ,_cyfsk     ; Dirty: not usable
-          LD    A,(CY_MAX)
-          LD    D,A
-          LD    A,(HL)
-          CP    D
-          JR    C,_cyfsk
-          LD    (CY_MAX),A
-          LD    C,E
-_cyfsk:   INC   HL
-          INC   E
-          DJNZ  _cyfnx
-          LD    A,C
-          INC   A             ; FF: no clean page
-          JR    Z,_cyerr
-          LD    A,C
-          LD    (SLOT),A
+					; Purge failed -> demote this slot's LRU to 0 (leave DIRTY set!) and try next slot
+					LD    A,(SLOT)   ; Make the failed page the most recently accessed so it
+					CALL  up_lru     ; doessn't show up in the next search
+          LD    HL,CY_MAX  ; Can we go around again?
+          DEC   (HL)
+					JR    NZ,_cytry  ; Try next-oldest slot (up to 8 attempts)
 
-_cyok:    POP   BC
-          POP   DE
-          POP   HL
-          LD    A,(SLOT)
-          OR    A           ; Carry = 0
+          ; Tried 8 times so every slot will have been checked. Can't find anything
+					; suitable. All pages dirty and purge fails.
+          POP     BC
+          POP     DE
+          POP     HL
+          SCF               ; Carry = 1 (error: no reusable slot)
           RET
 
-_cyerr:   POP   BC
-          POP   DE
-          POP   HL
-          SCF               ; Carry: no page can be reused
+_cyok:    POP     BC
+          POP     DE
+          POP     HL
+          LD      A,(SLOT)
+          OR      A               ; Carry = 0
           RET
 
 ; ----- cpymeta -----
 ; Copy the current target into one of the cache meta data slots. This is
 ; used when a new slot has been chosen for the data.
 ; INPUT:   A - Slot number
-; All registers preserved.
+; All registers preserved except FLAGS.
 cpymeta:  PUSH HL
           PUSH DE
           PUSH BC
+					LD   B,A      ; Slot number (saved)
+					ADD  A,A      ; Slotx2
+					ADD  A,A      ; Slotx4
+					ADD  A,B      ; Slotx5
           LD   HL,META
-          OR   A          ; Slot zero so we have the target address
-          JR   Z,_docpy
-
-          LD   B,A        ; Counter
-          LD   DE,TESTSZ
-_nxtmet:  ADD  HL,DE
-          DJNZ _nxtmet
-
-          ; HL points to the start of the meta data area
-_docpy:   LD   DE,SDCARD
-          EX   DE,HL
-          LD   BC,TESTSZ
-          LDIR
+					CALL ADD8T16  ; Offset into META table for this slot
+					LD   A,B      ; Get the slot number back
+_docpy:   EX   DE,HL
+					LD   HL,SDCARD
+          LDI            ; Copy the 5 bytes
+          LDI
+          LDI
+          LDI
+          LDI
           POP  BC
           POP  DE
           POP  HL
@@ -908,43 +559,21 @@ nxtlru:   INC   (HL)
 _lruok:   INC   HL
           DJNZ  nxtlru
           POP   HL
-          XOR   A
-          LD    (HL),A
-
-if IS_DEBUG
-          LD    HL,_m8
-          CALL  PRINT
-          LD    HL,LRU
-          LD    B,NUMSECT
-_dnxt:    LD    A,(HL)
-          INC   HL
-          CALL  WRITE_8
-          LD    A,'-'
-          RST   08h
-          DJNZ  _dnxt
-          CALL  NL
-endif
+          LD    (HL),0
 
           POP   BC
           POP   HL
           RET
 
-if IS_DEBUG
-_m8:      DEFB  'LRU Values: ',0
-endif
-
-
 ; ----- _chkcach -----
-; Look for the SDCARD/SECTOR address in the cached blocks.
+; Look for the SDCARD/SECTOR address in the cached slot.
 ; INPUTS: None
 ; OUTPUT: BC       - address of buffer to use
-;         A & Z    - Z (set) if no entry in the cahce, NZ if found.
+;         A & Z    - Z (set) if no entry in the cache, NZ if found.
 _chkcach:  LD   B,NUMSECT   ; Number of cached sectors
            LD   C,0         ; Which cache entry is being used?
            LD   DE,META
 _nxtent:   PUSH BC          ; Reuse BC
-           PUSH DE          ; Start of this meta block
-
            LD   B,TESTSZ    ; Number of bytes to check
            LD   HL,SDCARD   ; Test pattern to repeat
 _nxtb:     LD   A,(DE)
@@ -954,7 +583,7 @@ _nxtb:     LD   A,(DE)
            JR   NZ,_miss
            DJNZ _nxtb
 
-           ; If we get here then the target block is in this
+           ; If we get here then the target slot is in this
            ; cache entry so won't need to load. Don't need to
            ; change the cache values but need to update the
            ; correct LRU and stats.
@@ -963,22 +592,10 @@ _nxtb:     LD   A,(DE)
            LD   HL,ST_HITS
            CALL INC64
 
-           POP  DE       ; Discard the start of meta data
-           POP  BC       ; Get the block number stored in C
+           POP  BC       ; Get the slot number stored in C
            LD   A,C
            LD   (SLOT),A ; Store for later
 
-if IS_DEBUG
-           PUSH  HL
-           PUSH  AF
-           LD    HL,_m10
-           CALL  PRINT
-           LD    A,C
-           CALL  WRITE_8
-           CALL  NL
-           POP   AF
-           POP   HL
-endif
            CALL up_lru
 
            ; Get the address of the slot we're using. Need to return
@@ -991,50 +608,33 @@ endif
            OR   A
            RET
 
-           ; Wasn't this cache entry so try the next
-_miss:     POP  DE          ; Start of last meta data
-           POP  BC          ; Any more meta data blocks available?
+; Wasn't this cache entry so try the next
+; Advance DE by remaining B bytes to reach start of next META entry!
+; (Since METASZ == TESTSZ, DE + remaining B == next entry)
+_miss:     DEC  B           ; Note: INC DE already ran once after the mismatching byte
+           LD   A,B
+					 EX   DE,HL
+					 CALL ADD8T16     ; HL = next META entry
+					 EX   DE,HL
+           POP  BC          ; Any more meta data slot available?
+           INC  C
+           DJNZ _nxtent
 
-           REPT METASZ
-           INC  DE          ; Step to start of next meta data block
-           ENDM
-
-           INC   C          ; Next slot number
-
-           DJNZ  _nxtent
-
-if IS_DEBUG
-           CALL  NL
-endif
            ; Get to here then there's no match in the cache
            XOR   A          ; Return zero for cache miss
            RET
 
-if IS_DEBUG
-_m10:      DEFB  "Cache match in page: ",0
-endif
-
 ; ----- getent -----
 ; Get the address of the cache slot we're using. Need to return
-; this in BC. Slot number is in A
+; this in BC. Slot number is in A. BC = $200 x A
 ; INPUT:   A - Slot number
 ; OUTPUT  BC - Address of the start of the slot
 ; A NOT preserved.
-getent:    PUSH HL
-           LD   HL,CACHE
-           OR   A        ; If slot zero then nothing to do
-           JR   Z,_retchc
-           LD   B,A
-nxtchch:   REPT SECINC   ; Add 512 to HL
-           INC  H
-           ENDM
-           DJNZ nxtchch
-_retchc:   LD   C,L
-           LD   B,H
-           POP  HL
-           RET
-
-
+getent:    LD   BC,CACHE
+					 ADD  A,A      ; Ax2 = SLOTx2 to get to 512 bytes
+					 ADD  A,B      ; Add to upper byte of base CACHE
+					 LD   B,A      ; BC points to start of buffer
+					 RET
 
 ; -- calcoff
 ; Return HL as the offset into the blkbuf of the currently selected sector.
@@ -1048,58 +648,25 @@ calcoff:    LD    HL,0
             RR    L
             RRCA
             RL    H
-            LD    A,C
-            ADD   L
-            LD    L,A
-            LD    A,B
-            ADC   A,H
-            LD    H,A         ; HL: Start of sector data
+						ADD   HL,BC
             RET
 
 ; -- INC64
 ; Increment the 64 bit number pointed to by HL
 ; INPUT  HL -  pointer to the number
-; A, HL, B not preserved
-INC64:      LD    B,4
-.nextb      LD    A,(HL)
-            INC   A
-            LD    (HL),A
-            OR    A
+; OUTPUT HL not preserverd, all otther registers not touched.
+INC64:      INC   (HL)
             RET   NZ
-            ; If it's wrapped to zero then next byte
-            INC   HL
-            DJNZ  .nextb
+						INC   HL
+						INC   (HL)
+            RET   NZ
+						INC   HL
+						INC   (HL)
+            RET   NZ
+						INC   HL
+						INC   (HL)
             RET
 
-if IS_DEBUG || IS_TRACE
-
-_showlog:   PUSH  AF
-            PUSH  BC
-            PUSH  DE
-            PUSH  HL
-
-            LD    (_scrt+1),DE
-            LD    (_scrt+3),HL
-
-            LD    HL,_m17
-            CALL  PRINT
-            LD    HL,(_scrt+3)
-            CALL  WRITE_16
-            LD    HL,(_scrt+1)
-            CALL  WRITE_16
-            CALL  NL
-
-            POP   HL
-            POP   DE
-            POP   BC
-            POP   AF
-            RET
-
-_m17   DEFB  'Logical address: ',0
-
-_scrt  DEFS    16
-
-endif
 
 
 
@@ -1178,6 +745,9 @@ LRU      DC    NUMSECT,0
 ; writes have been made to the cache entry but nothing has been written
 ; to the SDCard. When a page has been written the matching dirty bits
 ; should be cleared.
+
+; NOTE!!!! The code is optimised such that DIRTY must be immediately
+; followed in memory by CACHE. Don't put anything in-between these defs.
 DIRTY    DC    NUMSECT,0
 
 ; The cache data itself

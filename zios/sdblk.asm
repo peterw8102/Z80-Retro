@@ -109,35 +109,32 @@ MARK:     PUSH   HL
 ; disk.
 ; INPUTS: A - if non-zero then ALSO flush all data from the cache
 ;             and force a reload from the device.
-; OUTPUT: A = 0 and Z if everything was written; A = 1 and NZ if a write
+; OUTPUT: A = 0 and Z if everything was written; A>0 and NZ if a write
 ;         failed (those pages stay marked dirty).
-SD_PRG:   PUSH    AF
-          LD      HL,IDX
-          LD      DE,DIRTY
-          LD      BC,NUMSECT << 8   ; B = count, C = 0: no errors
-_nxtdrt:  LD      A,(DE)
-          OR      A
-          CALL    NZ,DOPURG   ; HL points to IDX entry,
-          JR      Z,_prgok    ; Z: not dirty, or written successfully
-          LD      C,1         ; The write failed: remember it
-_prgok:   INC     HL          ; Next IDX
-          INC     HL
-          INC     HL
-          INC     HL
-          INC     DE          ; Next DIRTY flag
-          ; And go aroubd again
-          DJNZ    _nxtdrt
-          POP     AF
-          OR      A
-          JR      Z,_prgret   ; Don't invalidate the cached data
+SD_PRG:   PUSH   AF              ; A!=0 then empty cache
+          LD     HL,DIRTY
+					LD     BC,NUMSECT<<8   ; B = count, C = 0: no errors
+					LD     D,0             ; D = Slot number
+_nxtdrt:	LD     A,(HL)
+					OR     A
+					LD     A,D             ; Slot number in A
+					CALL   NZ,DOPURG       ; Clear slot D
+					ADD    A,C             ; Count of number of errors
+					LD     C,A
+					INC    HL              ; Next DIRTY[D]
+					INC    D               ; SlotNum = next slot number
+					DJNZ   _nxtdrt
+					POP    AF              ; Dirty handled. Clear cache?
+					OR     A
+					JR     Z,_prgret       ; Skip the cache clear
 
-          ; Invalidate all stored data and force reload from device.
-          PUSH    BC          ; C = write result (the LDIRs clobber it)
-          LD      HL,META
-          LD      DE,META+1
-          LD      (HL),2
-          LD      BC,METASZ * NUMSECT - 1   ; Was N: wrote one byte too many (into LRU)
-          LDIR
+					; Clear the entire cache
+					PUSH   BC              ; Save purge error count
+					LD     HL,META
+					LD     DE,META+1
+					LD     (HL),2          ; Invalid drive number
+          LD     BC,METASZ * NUMSECT - 1
+					LDIR
 
           ; Pages that could not be written are dropped: they no longer
           ; belong to any sector and must not be written later.
@@ -150,9 +147,10 @@ _prgok:   INC     HL          ; Next IDX
           LD      BC,NUMSECT + (SECTSZ * NUMSECT) - 1   ; Was N: wrote one byte too many
           LDIR
           POP     BC
-_prgret:  LD      A,C
-          OR      A
-          RET
+
+_prgret:  LD     A,C             ; The error count
+          OR     A
+					RET
 
 ; -------- SD_STAT --------
 ; Copy out the disk stats to the buffer provided (if not null).
@@ -227,55 +225,52 @@ _cino:    POP     HL
           POP     BC
           RET
 
-; ----- PURGONE  ------
-; Purge data in page 'A'. Data is written to the SDCard and the DIRTY flag cleared
-; INPUTS: HL   - Points to the dirty flag
-;         A    - Cache page number
-; OUTPUT: Z set on success (DIRTY[A] cleared); NZ on write failure.
-;         All registers preserverd.
-PURGONE:
-					EX     DE,HL     ; DE = DIRTY[A]
-          LD     HL,IDX
-					RLCA              ; SLOT# Ax2
-					RLCA              ; SLOT# Ax4
-          CALL   ADD8T16    ; HL=Get the IDX slot. HL points to the pointers to the data we want
-
-					; At this point:
-					;   HL = IDX[A]
-					;   DE = DIRTY[A]
-					; Drop through to DOPURG
-
 ; -------- DOPURG --------
-; Purge cache page 'C' to SDCard.
-; INPUTS:  HL  - Points to IDX entry
-;          DE  - Points to the dirty marker which needs to be cleared
-; OUTPUT:  Z set on success (DIRTY cleared); NZ on write failure.
-; Preserves: BC, DE, HL (clobbers AF)
+; Purge cache page 'D' to SDCard.
+; INPUTS:  A   - Slot number
+; OUTPUT:  A   - Zero on sucess, 1 if the page can't be purged.
+; A not preserved
 DOPURG:   PUSH    BC
           PUSH    DE
           PUSH    HL
 
-          LD      E,(HL)         ; Load META data pointer from IDX
-          INC     HL
-          LD      D,(HL)
-          INC     HL
-          LD      C,(HL)         ; Load CACHE data pointer from IDX+1
-          INC     HL
-          LD      B,(HL)
-          EX      DE,HL          ; HL: Meta data pointer, BC: Cache data pointer
-          CALL    PURGE
-          POP     HL
+					; Use slot number in A to get the meta data
+					; and cache addresses. Want:
+					;    HL = Pointer to meta data for slot
+					;    DE = address of cache data (512 bytes)
+					LD      D,A
+					CALL    getent         ; BC = CACHE + ( BC x 512 )
+
+					; Compute HL = META + (D x 5)
+					LD      A,D
+					ADD     A,A            ; Slot x2
+					ADD     A,A            ; Slot x4
+					ADD     A,D            ; Slot x5
+					LD      HL,META
+					CALL    ADD8T16        ; HL points to META[D] - meta data for SLOT[D]
+					CALL    PURGE
+					JR      NZ,_dpfail     ; If the write failed the page stays dirty
+
+          ; Write succeeded -> clear DIRTY[D]
+          LD      A,D
+          LD      HL,DIRTY
+          CALL    ADD8T16        ; HL = DIRTY[D]
+          LD      (HL),0         ; Clear dirty flag
+          XOR     A              ; A = 0, Z set (success)
+          JR      _dpdone
+
+_dpfail:  LD      A,1
+          OR      A               ; A = 1, NZ set (failure)
+_dpdone:  POP     HL
           POP     DE
-          JR      NZ,_dpfail     ; If the write failed the page stays dirty
-          LD      (DE),A         ; the error ignored: the data was lost)
-_dpfail:  POP     BC
+          POP     BC
           RET
 
 ; -------- PURGE --------
 ; Write the 512 byte buffer pointed to by BC (CACHE[]) to the sector address
 ; pointed to by HL (META[]). Purge dirty data to the SDCard for a single
 ; cache entry.
-; INPUTS: DE    - Address of data
+; INPUTS: BC    - Address of data
 ;         HL    - Points to the meta data block (SDCard number then 4 byte sector address)
 ; OUTPUT:
 ; Registers NOT preserved
@@ -484,7 +479,7 @@ _wrs:     INC   HL         ; Next LRU entry
           LD    A,(HL)     ; Get the dirty flag
           OR    A
           LD    A,C        ; Get the slot back into A
-          CALL  NZ,PURGONE ; Try to flush dirty slot (returns Z if clean/flushed)
+          CALL  NZ,DOPURG  ; Try to flush dirty slot (returns Z if clean/flushed)
           JR    Z,_cyok
 
 					; Purge failed -> demote this slot's LRU to 0 (leave DIRTY set!) and try next slot
@@ -702,26 +697,6 @@ SECTOR   DW    0,0  ; Sector address (512 byte) within that SDCard
 
 CHC_WK   EQU   SECTOR   ; Reuse SECTOR to hold a pointer into cache during purge ops
 META_WK  EQU   SECTOR+2 ; And a temporary pointer into the meta data area
-
-
-; IDX: Set of pointers to each set of cache data information. Each entry in
-; this array comprises the following data:
-;   Dirty flag
-;   Pointer to META data
-;   Pointer to CACHE data
-; 5 bytes in total
-t_cache    DEFL  CACHE
-t_meta     DEFL  META
-IDX:       REPT NUMSECT
-           DW   t_meta        ; Pointer to the associated meta data entry
-           DW   t_cache       ; Pointer to this cache entry
-
-t_meta     +=   METASZ
-t_cache    +=   SECTSZ
-
-           ENDM
-
-
 
 ; The cache metadata. Format is:
 ;   +------------+------------+------------+------------+------------+

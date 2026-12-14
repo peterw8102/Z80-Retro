@@ -424,13 +424,13 @@ LNINSDEL:   CALL    isCInReg        ; C clear if inside region, L = VLINE
 ; L:     Contains VLINE
 isCInReg:   LD      A,(VLINE)
 isInReg:  	LD      HL,SCR_TOP
-						CP      (HL)
-            LD      L,A
-						RET     C
-						INC     HL             ; HL -> SCR_BOT
-            LD      A,(HL)
-            CP      L
-            RET                    ; Is SCR_BOT < VLINE? (Sets C if outside, clears C if inside)
+						CP      (HL)   ; Is A < SCR_TOP?
+						RET     C      ; Yes -> outside (Carry already set)
+						INC     HL     ; HL -> SCR_BOT
+            CP      (HL)   ; Compare A against SCR_BOT
+						RET     Z      ; A == SCR_BOT -> inside (Carry is clear!)
+						CCF            ; A < SCR_BOT (C=1 -> C=0 inside), A > SCR_BOT (C=0 -> C=1 outside)
+            RET
 
 
 ; ------ V_NORM
@@ -1011,7 +1011,7 @@ V_ADJ:      LD      HL,VCOL
 
             ; Check for dropping off the bottom of the scroll region.
 .nolunder:  LD      L,A                ; Save VLINE
-            LD      A,(SCR_BOT)
+						LD      A,(SCR_BOT)
             INC     A
             CP      L
             JR      NZ,.noscroll       ; Can't scroll
@@ -1195,7 +1195,7 @@ V_CENABLE:  OR       A
 
             ; DSEG
 APPPAGE:    DB      20h        ; The memory page that should be restored at the end of an operation (usually V_PTR)
-VPTR::      DW      VIDEOM     ; Pointer to cursor location
+VPTR        DW      VIDEOM     ; Pointer to cursor location
 VLINE       DB      0          ; Line number
 VCOL        DB      0          ; Col position
 
@@ -1218,7 +1218,7 @@ VARG1       DB      1          ; First modifier in an escape sequence
 VARG2       DB      1          ; Second modifier in an escape sequence
 
 ; Define the scroll region with precalculated values for scrolling.
-SCR_TOP::   DB      0
+SCR_TOP     DB      0
 SCR_BOT     DB      NUMLNS-1
 SCR_MTOP    DW      VIDEOM            ; First byte in the scroll region
 SCR_MBOT    DW      LASTBYTE          ; Last byte in the scroll region

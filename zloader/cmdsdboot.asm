@@ -363,7 +363,7 @@ _xxx:       LD    (HL),0
             LD    C,L             ; 'C' contains the ID of the image we want
             LD    (IX+1),C
             LD    A,1
-            LD    (IX),A
+            LD    (IX),A          ; Set the 'in use' flag in the first byte
 
             CALL  WASTESPC
             LD    HL,(INPTR)
@@ -396,11 +396,11 @@ _xxx:       LD    (HL),0
 
 
             ; The read command is either relative (for a mapped drive reference) or
-            ; raw for an absolute sector address.
+            ; raw for an absolute block address.
             LD   A,(SDMP_MD)
             CP   A_DSKRD        ; Relative read
-            LD   A,0
-            LD   (IX+10),A      ; Clear drive number (abs can only reference SDCard 1)
+            ; LD   A,0            ; Clear A but make sure we don't upset the flags here
+            ; LD   (IX+10),A      ; Clear drive number (abs can only reference SDCard 1)
             LD   DE,(SDMP_L)
             LD   HL,(SDMP_L+2)
 

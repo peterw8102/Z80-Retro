@@ -308,6 +308,9 @@ _PAUSE:     LD      H,$0F
 ;
 ; NOTE: The correct drive must have been selected in SD_INIT BEFORE attempting
 ; to read or write from a drive.
+;
+; OUTPUT: A=0,  Z set for success
+;         A!=0, Z clear for fail
 SD_WBLK:  CALL       SD_INIT        ; Writes did not initialise the card: if the first
                                     ; operation after power-up was a write (e.g. WI or
                                     ; SW) the card was still idle, rejected the command

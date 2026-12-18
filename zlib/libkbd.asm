@@ -39,8 +39,7 @@ F5_ROW          EQU     7
 
 ; ---- KBDINIT
 ; Initialise the input buffers and pointers.
-KBDINIT:        PUSH     HL
-                LD       HL,codeBuf
+KBDINIT:        LD       HL,codeBuf
                 LD       (codeWrPtr),HL
                 LD       (codeRdPtr),HL
                 LD       HL,kbdBuf
@@ -50,11 +49,7 @@ KBDINIT:        PUSH     HL
                 LD       (kbdCnt),A
                 LD       (kbdMode),A
                 LD       (kbdCaps),A
-                CALL     CLRSCAN
-                POP      HL
-                RET
-
-
+                JR       CLRSCAN
 
 ; ------ KBDCHAR
 ; Return next character from input queue. This is a BLOCKING CALL and will not return
@@ -67,15 +62,8 @@ KBDINIT:        PUSH     HL
 ; + There are characters in the short kbdBuf OR
 ; + Prime the kbdBuf from the codeBuf (and decode scan codes to ASCII/VT100)
 ; Note that one scan code row can generate multiple keyboard codes.
-KBDCHAR:        LD       A,(kbdCnt)
-                OR       A
-                JR       NZ,.gotchr
-
-.again:         CALL     PRIMEBUF                  ; Nothing in kbdBuf so prime from the codeBuf
-
-.gotchr:        LD       A,(kbdCnt)                ; If there's still nothing then there are no waiting keys.
-                OR       A
-                JR       Z,.again                  ; Nothing so wait (blocking)
+KBDCHAR:        CALL     KBDCHK
+                JR       Z,KBDCHAR                 ; Nothing so wait (blocking)
 
                 DEC      A                         ; There's at least one character
                 LD       (kbdCnt),A
@@ -134,21 +122,19 @@ KBDSCAN:        PUSH     AF
                 LD       (pressed),A
 
                 ; Nothing pressed so exit now.
-                POP      BC
-                POP      AF
-                RET
+                JR       .exit_bc
 
 .fullscn:       PUSH     DE
                 PUSH     HL
 
-                LD       HL,kbdState
-
                 ; Poll each scan row and return if no keys pressed.
+                LD       HL,kbdState
                 LD       A,(kbdBase)      ; Base value
+								LD       D,A              ; Save the output value for the next row.
                 LD       B,9              ; Row count
                 LD       C,0              ; Change flag (any keys up or down)
-
-_nxts:          PUSH     AF
+								; Poll all 9 keyboard scan rows and store results.
+.nxts:          LD       A,D
                 OUT      (KBD_IO),A       ; Select keyboard row
                 IN       A,(KBD_IO)       ; Result...
                 CPL                       ; Want a '1' for pressed keys
@@ -161,58 +147,53 @@ _nxts:          PUSH     AF
                 LD       C,A              ; C will be non-zero at the end if there are any changes
                 INC      HL
                 INC      HL               ; Ready for next row
-                POP      AF
-                INC      A
-                DJNZ     _nxts            ; Any more rows to check?
+                INC      D
+                DJNZ     .nxts            ; Any more rows to check?
 
+								; All rows polled. Were there any changes
+								; (recorded in C!=0). Managet he auto-repeat timer.
+                LD       HL,rpCount
                 LD       A,C
                 OR       A                ; If any keys change state then reset
-                JR       Z,.nochng        ; No keys have changed state
+                JR       Z,.nochng        ; No keys have changed state. C is zero here.
 
-                ; At least one key has changed state
-                LD       A,(rpCount)
+								; Key state changed -> reload rpCount (firstRpt if rpCount != 0, else reRep)
+                LD       A,(HL)
                 OR       A
                 LD       A,reRep
                 JR       Z,.fast
                 LD       A,firstRpt
-.fast:          LD       (rpCount),A
-                JR       .cdown
+.fast:          LD       (HL),A
+                JR       .saveState
 
-.nochng:        LD       A,(rpCount)       ; Timeout for keyboard repeat?
-                DEC      A
-                LD       (rpCount),A
-                CALL     Z,CLRSCAN
-.cdown:         LD       A,C
-                OR       A
-                JR       NZ,_saveState
-
-                POP      HL
-                POP      DE               ; All done, no keys pressed. Return as quickly as possible
-                POP      BC
-                POP      AF
-                RET
+								; No keys changed so repeat count is in action
+.nochng:        DEC      (HL)
+                JR       NZ,.exit_all    ; Not zero yet and nothing changed -> exit immediately!
+                CALL     CLRSCAN
+								LD       (HL),reRep
+                ; Fall straight into .saveState immediately (fixes 1-tick repeat delay!)
 
                 ; At this point the kbdState array contains the results of the old and new scan rows and
                 ; we know that there's at least one key that's changed state. Pull out each changed
                 ; combination and add them to the event queue. Also reset the auto-repeat counter if
                 ; the only key pressed is a meta key or if there are more than one key pressed.
 
-
-_saveState::    LD       A,(kbdState+menu2Row*3)
+.saveState      ; Build meta-key bitmask in E
+ 								LD       A,(kbdState+menu2Row*3)
                 AND      20h                       ; Ignore everything except MNU
                 LD       E,A
 
-                ; Same for the FN2 row
-                LD       A,(kbdState+fn2Row*3)
+                LD       A,(kbdState+fn2Row*3)     ; Same for the FN2 row
                 AND      40h                       ; Ignore everything except FN2
                 OR       E
                 LD       E,A
 
                 ; And finally the row with all the other control keys in
                 LD       A,(kbdState+stateRow*3)
-                AND      17h                       ; Mask out non meta keys
+                AND      17h                       ; SHIFT, CTRL, OPT, FN1
                 OR       E
                 LD       E,A                       ; Save meta key modes
+								LD       (kbdMode),A               ; Store for later
 
                 ; 'E' now contains the meta state for the keyboard for this key scan.
                 ;    x 1 1 1 x 1 1 1
@@ -222,12 +203,10 @@ _saveState::    LD       A,(kbdState+menu2Row*3)
                 ;      | | +-------------> FN1
                 ;      | +---------------> Menu
                 ;      +-----------------> FN2
-                LD       (kbdMode),A               ; Store for later
 
+								; Check BRK_HK. If non-zero then check whether F5 has been pressed.
                 OR       A
                 JR       NZ,.nobrk
-
-                ; Check BRK_HK. If non zero then check whether F5 has been pressed.
                 LD       HL,(BRK_HK)
                 LD       A,L
                 OR       H
@@ -235,7 +214,7 @@ _saveState::    LD       A,(kbdState+menu2Row*3)
 
                 ; Check 'pressed' status for F5
                 LD       A,(kbdState+F5_ROW*3)     ; New state
-                BIT      1,A                       ; F5
+                BIT      1,A                       ; F5 pressed?
                 JR       Z,.nobrk
 
                 ; Break is pressed. Was it pressed on last scan?
@@ -252,17 +231,17 @@ _saveState::    LD       A,(kbdState+menu2Row*3)
                 POP      HL
                 POP      DE
                 POP      BC
-                POP      HL
+                POP      HL   ; Dump the return address.
                 LD       A,3
                 JP       (HL)
 
-
-                ; Copy changed keys into the processing queue (without decoding) and
-                ; count the number of character keys pressed.
+								; Scan all 9 rows for newly pressed non-meta keys
+                ; D low nibble  = actual row index (0..8)
+                ; D high nibble = count of rows with pressed character keys
 .nobrk:         LD       D,0           ; Number of rows with character generating keys pressed, excluding metas
                 LD       B,9           ; Number of rows
                 LD       HL,kbdState   ; Step back through the table
-_pnxtrow:       LD       A,(HL)        ; New state
+.pnxtrow:       LD       A,(HL)        ; New state
                 LD       C,A           ; Save
                 INC      HL
                 XOR      A,(HL)        ; Compare with last poll. 1s mean a changed state
@@ -271,6 +250,7 @@ _pnxtrow:       LD       A,(HL)        ; New state
                 AND      C             ; a '1' now means a key has been pressed in this row
                 AND      (HL)          ; Ignore meta keys
                 JR       Z,.nokey
+
                 ; At least one key pressed. Output this row for processing,
                 ; D:   Row number
                 ; A:   Changed key
@@ -278,7 +258,7 @@ _pnxtrow:       LD       A,(HL)        ; New state
                 CALL     saverow
                 INC      D             ; Number or rows with pressed character keys
 .nokey:         INC      HL            ; Next row
-                DJNZ     _pnxtrow
+                DJNZ     .pnxtrow
 
                 ; If there were no character generating keys pressed then reset the
                 ; auto repeat counter.
@@ -288,21 +268,21 @@ _pnxtrow:       LD       A,(HL)        ; New state
                 LD       (pressed),A
 
                 OR       A
-                JR       NZ,.cont      ; If there are no pressed keys then...
+                JR       NZ,.exit_all  ; If there are no pressed keys then...
                 LD       A,firstRpt    ; ...reset the repeat key counter
                 LD       (rpCount),A
 
                 ; All rows processed and queued so OK to return.
-.cont           POP      HL
+.exit_all:      POP      HL
                 POP      DE
-                POP      BC               ; All done, no keys pressed. Return as quickly as possible
+.exit_bc:       POP      BC               ; All done, no keys pressed. Return as quickly as possible
                 POP      AF
                 RET
 
 ; ------ saverow
 ; HL: Points to the current location in kbdState (the previous poll result)
-; D:  Row number
 ; A:  Key changes
+; B:  Number of rows remaining to check. 9-B = row number
 ; E:  Meta keys
 ;
 ; Each entry in the code buffer is three bytes:
@@ -310,7 +290,6 @@ _pnxtrow:       LD       A,(HL)        ; New state
 ;
 ; Preserve: HL, BC, DE
 saverow:        PUSH     HL
-                PUSH     DE
                 PUSH     AF
                 LD       HL,(codeWrPtr)
                 LD       (HL),E            ; Save Meta
@@ -323,7 +302,10 @@ saverow:        PUSH     HL
                 LD       (HL),A            ; Changed keys
                 INC      HL
 
-                ; Wrap around?
+                ; Wrap around? Only the low order byte need to be checked
+								; because 3 (size of entry) and 256 (size of byte) are coprime.
+								; With a buffer size of 384 bytes the low order byte of each
+								; entry will be unique.
                 LD        A,L
                 CP        low (codeBuf + CODE_BUFSIZE * 3)
                 JR        NZ,.nowrap
@@ -332,51 +314,12 @@ saverow:        PUSH     HL
                 LD        HL,codeBuf
 
                 ; Is the buffer full? (HL = codeRdPtr)
-                ; Buffer is <256 bytes so only compare the low 8 bits
+                ; See comment above for why we only need to check L.
 .nowrap:        LD        A,(codeRdPtr)
                 CP        L
                 JR        Z,.full
                 LD        (codeWrPtr),HL
-.full:          POP       DE
-                POP       HL
-                RET
-
-; ------ RXSCAN
-; Return the next entry from the scan queue.
-;
-; Returns:
-; A: Zero if no scan codes available (reflected in Z flag)
-; D: Meta flags in place for this scan code
-; E: Row number for this scan code
-; C: The scan code (each bit set is a pressed key in that row)
-RXSCAN::        PUSH      HL
-
-                LD        HL,(codeRdPtr)
-                LD        A,(codeWrPtr)
-                CP        L         ; If the same then there are no scan codes to process
-                JR        Z,.empt
-
-                ; Three bytes are: [META][ROW][KEYS]
-                LD        D,(HL)       ; Store the meta flags for later
-                INC       HL
-                LD        E,(HL)       ; Row number
-                INC       HL
-                LD        C,(HL)       ; The scan code
-                INC       HL           ; Pointing to next entry (or overflow)
-
-                LD        A,L
-                CP        low (codeBuf + ( CODE_BUFSIZE * 3 ) )
-                JR        NZ,.nowrap
-                LD        HL,codeBuf
-.nowrap:        LD        (codeRdPtr),HL
-
-                POP       HL
-                LD        A,C           ; C is the last scan code so can't be zero.
-                OR        A
-                RET
-
-.empt:          XOR       A
-                POP       HL
+.full:          POP       HL
                 RET
 
 
@@ -387,19 +330,28 @@ RXSCAN::        PUSH      HL
 ; to the kbdBuf (because some scan codes do things like change caps lock)
 ; then process the next code. Keep going until the number of characters
 ; in kbdBuf is greater than zero.
-PRIMEBUF:       PUSH      HL
-                PUSH      DE
+PRIMEBUF:       PUSH      DE
+
+                LD        DE,(codeRdPtr)
+                LD        A,(codeWrPtr)
+                CP        E         ; If the same then there are no scan codes to process
+                JR        Z,.emp_de
+
+                PUSH      HL
                 PUSH      BC
 
-nxtscan:        LD        HL,(codeRdPtr)
-                LD        A,(codeWrPtr)
-                CP        L         ; If the same then there are no scan codes to process
-                JR        Z,_empt
-
+								JR        .have_de
 
                 ; Three bytes are: [META][ROW][KEYS]
-                LD        A,(HL)    ; Meta flags. Need to choose which key table to use
-                LD        C,A       ; Store the meta flags for later
+.nxtscan:       LD        DE,(codeRdPtr)
+                LD        A,(codeWrPtr)
+                CP        E
+                JR        Z,.empt
+
+.have_de:       ; Three bytes from [DE] are: [META][ROW][KEYS]
+								LD        A,(DE)    ; Meta flags. Need to choose which key table to use
+                LD        C,A       ; C=META
+								INC       DE        ; Point to row
 
                 ; Meta state in A for the keyboard for this key scan.
                 ;    x 1 1 1 x 1 1 1
@@ -409,47 +361,40 @@ nxtscan:        LD        HL,(codeRdPtr)
                 ;      | | +-------------> FN1
                 ;      | +---------------> Menu
                 ;      +-----------------> FN2
-                LD        DE,tab_std
+								; Select correct key translation table.
+                LD        HL,tab_std
                 RRA
-                JR        NC,no_shift
-                LD        DE,tab_shft
-                JR        decode
-
-no_shift:       RRA
-                JR        NC,no_ctrl
-                LD        DE,tab_ctrl
-                JR        decode
-
-no_ctrl:        LD        A,(kbdCaps)
+                JR        C,.shift
+                RRA
+                JR        C,.ctrl
+                LD        A,(kbdCaps)
                 OR        A
-                JR        Z,decode
-                LD        DE,tab_caps
+                JR        Z,.decode
+                LD        HL,tab_caps
+                JR        .decode
+.shift:         LD        HL,tab_shft
+                JR        .decode
+.ctrl:          LD        HL,tab_ctrl
 
-decode:         EX        DE,HL         ; DE: Points into code buffer, HL: decode table
+.decode:        LD        A,(DE)        ; The row number. Translate into an offset
                 INC       DE
-                LD        A,(DE)        ; The row number. Translate into an offset
                 ADD       A             ; Multiple by 8
                 ADD       A
                 ADD       A
-                ADD       L             ; Add to start of key table
-                LD        L,A
-                LD        A,0
-                ADC       H
-                LD        H,A           ; Points to the correct ROW. Need to process the bits.
-                INC       DE
-                LD        A,(DE)        ; The keys pressed in this row,
+								CALL      ADD8T16       ; HL = HL+A, where HL=start of txlate table
+                LD        A,(DE)        ; The keys pressed bitmap in this row,
                 INC       DE            ; Ready for next row
 
                 ; Process each bit in the accunulator
-_nxtbit:        SLA      A
-                JR       NC,_nochr
+.nxtbit:        SLA      A
+                JR       NC,.nochr
 
                 ; Key pressed. Add to queue.
                 LD       B,(HL)        ; The keycode (C still contains the meta chars)
                 CALL     DOKEY         ; Add character in B to the input character queue
 
-_nochr:         INC      HL            ; Ready for the next bit
-                JR       NZ,_nxtbit    ; Check the next bit in this
+.nochr:         INC      HL            ; Ready for the next bit
+                JR       NZ,.nxtbit    ; Check the next bit in this
 
                 ; Finished, store modified codeRdPtr ready for next character
                 LD       A,E
@@ -462,11 +407,11 @@ _nochr:         INC      HL            ; Ready for the next bit
                 ; more scan codes.
                 LD       A,(kbdCnt)
                 OR       A
-                JR       Z,nxtscan
+                JR       Z,.nxtscan
 
-_empt:          POP       BC
-                POP       DE
+.empt:          POP       BC
                 POP       HL
+.emp_de:  			POP       DE
                 RET
 
 ; ------ DOKEY
@@ -578,7 +523,6 @@ _nostore:       POP      AF
 ; used as part of keyboard initialisation.
 CLRSCAN:        PUSH     HL
                 PUSH     BC
-                PUSH     AF
                 LD       HL,kbdState+1
                 LD       B,9
                 XOR      A
@@ -587,7 +531,6 @@ CLRSCAN:        PUSH     HL
                 INC      HL
                 INC      HL
                 DJNZ     .clrnxt
-                POP      AF
                 POP      BC
                 POP      HL
                 RET
@@ -930,11 +873,6 @@ VTMAP:          DW       0               ; $C0
                 DW       0
                 DW       0                ; EF
 
-
-
-
-
-
                 DSEG
 
 firstRpt        EQU       10
@@ -948,7 +886,6 @@ pressed         DB       0         ; non-zero if at least one key pressed
 
 kbdWrPtr::      DW       kbdBuf
 kbdRdPtr::      DW       kbdBuf
-kbdBufUsed      DS       1
 kbdBase         DB       0    ; Contains the upper 4 bits (LED control)
 kbdCaps         DB       0    ; 1 if caps lock is on
 kbdMode         DB       0    ; Keyboard mode bits (Shift CTRL etc)

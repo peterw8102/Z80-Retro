@@ -172,7 +172,7 @@ LD_STDSK: LD     A,D           ; Check drive number in range
 ; DW   drive  - If the device supports multiple disks then the mapped virtual drive number
 ;
 ; The map table will contain up to 16 entries (and on entries HL MUST point to
-; a memory region with at least 64 bytes available to accept the data)
+; a memory region with at least 48 (SZ_DRV*16) bytes available to accept the data)
 LD_QSDMP: PUSH     BC
           PUSH     DE
           PUSH     HL
@@ -186,17 +186,13 @@ LD_QSDMP: PUSH     BC
           ; Clear the output address space.
 .nomap:   LD       D,H         ; Save HL (target address) in DE
           LD       E,L
-          LD       B,64
+          LD       B,SZ_MAP
           XOR      A
 _clr:     LD       (HL),A
           INC      HL
           DJNZ     _clr
 
           LD       BC,1000h    ; B: counter, C: drive number
-
-          PUSH     AF
-          CALL     NL
-          POP      AF
 
 _nxdrv:   ; Map logical drive referenced in register C.
           LD       A,C

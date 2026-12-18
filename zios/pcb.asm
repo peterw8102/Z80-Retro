@@ -78,7 +78,10 @@ R_IY       DEFS    2
 ;   byte 1,2  The upper 10 bits of the 32 bit SD card address.
 ;
 ;THIS SPACE NEEDS TO BE INITIALISED ON RESTART.
-DRVMAP     DEFS    16*4
+SZ_DRV::   EQU     3            ; Size of each entru in bytes
+DRVMAP     DEFS    16*SZ_DRV
+
 
 ENDPCB     EQU     $
-SZ_PCB     EQU   ENDPCB-PROC
+SZ_PCB     EQU     ENDPCB-PROC
+SZ_MAP::   EQU     ENDPCB-DRVMAP ; Amount of space required to hold the whole map.

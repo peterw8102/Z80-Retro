@@ -24,7 +24,7 @@
 ;   byte 1,2  The upper 10 bits of the 32 bit SD card address.
           extrn DRVMAP
           extrn ENDPCB
-
+					extrn SZ_MAP
           extrn SZ_PCB
 
 ; SDCard DMA addresses
